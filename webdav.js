@@ -32,56 +32,203 @@ function cleanIPA(s) {
   return str;
 }
 
-// 通用双向智能逐词深度合并函数 (WebDAV 与 Gitee 共享算法，遵从删除墓碑表与时间戳)
+// 墓碑保留期：2 年（防止离线设备或欧路旧词在 60 天后因墓碑过期而“死灰复燃”）
+const TOMBSTONE_TTL_MS = 2 * 365 * 24 * 60 * 60 * 1000;
+const TOMBSTONE_MAX_ENTRIES = 20000;
+
+function parseTimestamp(val) {
+  if (typeof val === 'number' && !isNaN(val) && val > 0) return val;
+  if (typeof val === 'string' && val.trim()) {
+    const t = new Date(val).getTime();
+    return isNaN(t) ? 0 : t;
+  }
+  return 0;
+}
+
+// 通用词形与英美拼写归一器（独立自包含，供 WebDAV / Gitee / Eudic 同步共享）
+function extractBaseForms(word) {
+  const w = (word || "").toLowerCase().trim();
+  if (!w) return [];
+  const forms = new Set([w]);
+
+  // 仅对单个英文词做屈折还原，短语/句子保持原样
+  if (/^[a-z\-']+$/.test(w)) {
+    // 1. 英美拼写归一
+    if (w.endsWith("our") && w.length > 4) forms.add(w.slice(0, -3) + "or");
+    if (w.endsWith("or") && w.length > 3) forms.add(w.slice(0, -2) + "our");
+    if (w.endsWith("ise") && w.length > 4) forms.add(w.slice(0, -3) + "ize");
+    if (w.endsWith("ize") && w.length > 4) forms.add(w.slice(0, -3) + "ise");
+    if (w.endsWith("tre") && w.length > 4) forms.add(w.slice(0, -3) + "ter");
+    if (w.endsWith("ter") && w.length > 4) forms.add(w.slice(0, -3) + "tre");
+    if (w.endsWith("ogue") && w.length > 5) forms.add(w.slice(0, -4) + "og");
+    if (w.endsWith("og") && w.length > 3) forms.add(w.slice(0, -2) + "ogue");
+
+    // 2. 复数与第三人称单数 (-ies / -es / -s)
+    if (w.endsWith("ies") && w.length > 3) forms.add(w.slice(0, -3) + "y");
+    if (w.endsWith("es") && w.length > 3) {
+      forms.add(w.slice(0, -2)); // boxes -> box, watches -> watch
+      forms.add(w.slice(0, -1)); // cranes -> crane
+    }
+    if (w.endsWith("s") && !w.endsWith("ss") && w.length > 2) {
+      forms.add(w.slice(0, -1)); // scooters -> scooter, excavators -> excavator
+    }
+
+    // 3. 过去式 / 过去分词 (-ed)
+    if (w.endsWith("ied") && w.length > 4) forms.add(w.slice(0, -3) + "y");
+    if (w.endsWith("ed") && w.length > 3) {
+      const stem = w.slice(0, -2);
+      forms.add(stem);
+      forms.add(w.slice(0, -1)); // smiled -> smile
+      if (stem.length >= 3) {
+        const c1 = stem[stem.length - 1];
+        const c2 = stem[stem.length - 2];
+        if (c1 === c2 && /[b-df-hj-np-tv-z]/.test(c1)) {
+          forms.add(stem.slice(0, -1)); // stopped -> stop
+        }
+      }
+    }
+
+    // 4. 现在分词 / 动名词 (-ing)
+    if (w.endsWith("ing") && w.length > 4) {
+      const stem = w.slice(0, -3);
+      forms.add(stem);
+      forms.add(stem + "e"); // making -> make
+      if (stem.length >= 3) {
+        const c1 = stem[stem.length - 1];
+        const c2 = stem[stem.length - 2];
+        if (c1 === c2 && /[b-df-hj-np-tv-z]/.test(c1)) {
+          forms.add(stem.slice(0, -1)); // dripping -> drip, running -> run
+        }
+      }
+    }
+  }
+
+  return Array.from(forms);
+}
+
+// 清理过期或超量的删除墓碑表
+function pruneDeletionsMap(deletionsMap = {}) {
+  const now = Date.now();
+  const entries = Object.entries(deletionsMap || {})
+    .filter(([k, ts]) => k && typeof ts === 'number' && ts > 0 && (now - ts < TOMBSTONE_TTL_MS));
+  if (entries.length > TOMBSTONE_MAX_ENTRIES) {
+    entries.sort((a, b) => b[1] - a[1]);
+    entries.length = TOMBSTONE_MAX_ENTRIES;
+  }
+  const cleanMap = {};
+  for (const [k, ts] of entries) {
+    cleanMap[k.toLowerCase().trim()] = ts;
+  }
+  return cleanMap;
+}
+
+// 全字段精准脏检查：覆盖释义、例句、笔记、音标、时间戳与 SRS 熟练度，杜绝闪卡复习进度漏传
+function hasVocabDiff(mergedList = [], remoteList = []) {
+  if (mergedList.length !== remoteList.length) return true;
+  for (let i = 0; i < mergedList.length; i++) {
+    const w = mergedList[i];
+    const rw = remoteList[i];
+    if (!rw) return true;
+    if (
+      (w.text || "") !== (rw.text || "") ||
+      (w.trans || "") !== (rw.trans || "") ||
+      (w.phonetic || "") !== (rw.phonetic || "") ||
+      (w.context || "") !== (rw.context || "") ||
+      (w.notes || "") !== (rw.notes || "") ||
+      (parseInt(w.srsLevel) || 0) !== (parseInt(rw.srsLevel) || 0) ||
+      (parseInt(w.srsReviews) || 0) !== (parseInt(rw.srsReviews) || 0) ||
+      (w.srsNextReview || 0) !== (rw.srsNextReview || 0) ||
+      (w.updatedAt || 0) !== (rw.updatedAt || 0) ||
+      (w.date || 0) !== (rw.date || 0)
+    ) {
+      return true;
+    }
+  }
+  return false;
+}
+
+// 跨上下文（Background Service Worker <-> Notebook 页面）分布式租约同步锁
+const SyncLock = {
+  LOCK_KEY: '__antigravity_sync_lock_until',
+  TTL_MS: 35000,
+  async acquire(owner = 'unknown') {
+    if (typeof chrome === 'undefined' || !chrome.storage || !chrome.storage.local) return true;
+    return new Promise((resolve) => {
+      chrome.storage.local.get({ [this.LOCK_KEY]: 0 }, (res) => {
+        const now = Date.now();
+        const until = res[this.LOCK_KEY] || 0;
+        if (until > now) {
+          resolve(false);
+          return;
+        }
+        chrome.storage.local.set({ [this.LOCK_KEY]: now + this.TTL_MS }, () => resolve(true));
+      });
+    });
+  },
+  async release() {
+    if (typeof chrome === 'undefined' || !chrome.storage || !chrome.storage.local) return;
+    return new Promise((resolve) => {
+      chrome.storage.local.set({ [this.LOCK_KEY]: 0 }, () => resolve());
+    });
+  }
+};
+
+// 通用 CRDT (LWW-Element-Set) 双向智能逐词深度合并函数 (WebDAV 与 Gitee 共享算法)
+// 核心原则：
+// 1. 墓碑时间戳对比：只有 delTime >= itemEffectiveTime 时才删除；若用户在删除后重新收藏 (itemEffectiveTime > delTime)，词条胜出并自动清除旧墓碑。
+// 2. 字段级无损合并：优先保留有价值的真实语境例句/释义/笔记，冲突时严格按 updatedAt 最后写入胜出 (LWW)。
+// 3. 创建时间锁定：老词合并时取 Math.min(lCreate, rCreate)，绝不因跨设备同步被冲顶。
+// 4. SRS 熟练度 LWW：支持跨设备降级（如“熟练”点“忘了”归零），不再被 Math.max 锁死。
 function mergeVocabLists(localList = [], remoteList = [], deletionsMap = {}, lastSyncTime = 0) {
   const map = new Map();
 
-  // 1. 先存入云端所有词 (遵从删除墓碑判断，已被删除词坚决抹除)
+  const getItemUpdateTime = (item) => Math.max(parseTimestamp(item.updatedAt), parseTimestamp(item.date));
+  const getItemCreateTime = (item) => parseTimestamp(item.date) || parseTimestamp(item.updatedAt) || 0;
+
+  const isKilledByTombstone = (k, item) => {
+    const delTime = deletionsMap[k] || 0;
+    if (delTime <= 0) return false;
+    const itemTime = getItemUpdateTime(item);
+    // 严格 LWW-Element-Set 判定：若删除时间 >= 词条最后修改时间，则该词应被删除
+    if (delTime >= itemTime) return true;
+    // 否则说明用户在删除之后于另一设备显式重新收录了该词，清除过期墓碑
+    delete deletionsMap[k];
+    return false;
+  };
+
+  // 1. 先存入云端所有词
   remoteList.forEach(rItem => {
     const k = (rItem.text || rItem.word || "").toLowerCase().trim();
     if (!k) return;
-
-    const delTime = deletionsMap[k] || 0;
-    if (delTime > 0) {
-      // 该词已被用户在墓碑表中标记删除，坚决抹除，绝不复活
-      return;
-    }
-
-    map.set(k, Object.assign({}, rItem));
+    if (isKilledByTombstone(k, rItem)) return;
+    map.set(k, Object.assign({}, rItem, { text: k }));
   });
 
-  // 2. 逐词比对并合并本地词 (遵从删除墓碑与同步时间线判断)
+  // 2. 逐词比对并合并本地词
   localList.forEach(lItem => {
     const k = (lItem.text || lItem.word || "").toLowerCase().trim();
     if (!k) return;
+    if (isKilledByTombstone(k, lItem)) return;
 
-    const delTime = deletionsMap[k] || 0;
-    if (delTime > 0) {
-      // 该词已被标记删除，本地旧记录予以抹除，绝不复活
-      return;
-    }
-
-    const lUpdate = typeof lItem.updatedAt === 'number' ? lItem.updatedAt : (typeof lItem.date === 'number' ? lItem.date : (lItem.date ? new Date(lItem.date).getTime() : 0));
+    const lUpdate = getItemUpdateTime(lItem);
 
     if (!map.has(k)) {
-      // 云端没有该词：只要未在删除墓碑中显式标记删除，绝对保留本地词条并同步上传（彻底杜绝时间戳偏差导致的静默丢词）
-      map.set(k, Object.assign({}, lItem));
+      map.set(k, Object.assign({}, lItem, { text: k }));
     } else {
       const rItem = map.get(k);
-      const rUpdate = typeof rItem.updatedAt === 'number' ? rItem.updatedAt : (typeof rItem.date === 'number' ? rItem.date : (rItem.date ? new Date(rItem.date).getTime() : 0));
+      const rUpdate = getItemUpdateTime(rItem);
       const isLocalNewer = lUpdate >= rUpdate;
 
-      const lCreate = typeof lItem.date === 'number' ? lItem.date : (lItem.date ? new Date(lItem.date).getTime() : lUpdate);
-      const rCreate = typeof rItem.date === 'number' ? rItem.date : (rItem.date ? new Date(rItem.date).getTime() : rUpdate);
+      const lCreate = getItemCreateTime(lItem);
+      const rCreate = getItemCreateTime(rItem);
 
-      // 判断上下文例句是否为有价值的真实例句（排除空或默认占位语）
       const isMeaningfulContext = (c) => {
         if (!c || typeof c !== 'string') return false;
         const s = c.trim();
         return s.length > 0 && s !== "暂无上下文例句" && s !== "来自欧路词典同步";
       };
 
-      // 决胜例句：优先保留包含真实语境例句的一方，两者都有或都没有时以更新时间为准
+      // 决胜例句：优先保留真实语境例句，两者都有或都没有时按 LWW
       let finalContext = "";
       const lHasCtx = isMeaningfulContext(lItem.context);
       const rHasCtx = isMeaningfulContext(rItem.context);
@@ -93,7 +240,7 @@ function mergeVocabLists(localList = [], remoteList = [], deletionsMap = {}, las
         finalContext = (isLocalNewer ? (lItem.context || rItem.context) : (rItem.context || lItem.context)) || "";
       }
 
-      // 决胜释义：若一方有真实释义而另一方为默认占位，保留真实释义
+      // 决胜释义：优先保留真实释义，两者都有时按 LWW
       const isPlaceholderTrans = (t) => !t || t.trim() === "" || t.trim() === "暂无中文释义" || t.trim() === "暂无释义";
       let finalTrans = "";
       if (!isPlaceholderTrans(lItem.trans) && isPlaceholderTrans(rItem.trans)) {
@@ -104,7 +251,7 @@ function mergeVocabLists(localList = [], remoteList = [], deletionsMap = {}, las
         finalTrans = (isLocalNewer ? (lItem.trans || rItem.trans) : (rItem.trans || lItem.trans)) || "";
       }
 
-      // 决胜笔记：优先保留有笔记的一方
+      // 决胜笔记：优先保留有笔记的一方，两者都有时按 LWW
       let finalNotes = "";
       if (lItem.notes && lItem.notes.trim() && (!rItem.notes || !rItem.notes.trim())) {
         finalNotes = lItem.notes;
@@ -114,37 +261,43 @@ function mergeVocabLists(localList = [], remoteList = [], deletionsMap = {}, las
         finalNotes = (isLocalNewer ? (lItem.notes !== undefined ? lItem.notes : rItem.notes) : (rItem.notes !== undefined ? rItem.notes : lItem.notes)) || "";
       }
 
-      // 创建时间保护：取真实最早的创建时间，确保老词无论在哪个设备被合并都不会被意外置顶
-      const finalDate = (lCreate > 0 && rCreate > 0) ? Math.min(lCreate, rCreate) : (lCreate || rCreate || Date.now());
+      // 决胜 SRS 熟练度：按 srsUpdatedAt (或 updatedAt) 执行 LWW，确保“忘了/重置”降级操作能正确同步
+      const lSrsTime = parseTimestamp(lItem.srsUpdatedAt) || lUpdate;
+      const rSrsTime = parseTimestamp(rItem.srsUpdatedAt) || rUpdate;
+      const lRev = parseInt(lItem.srsReviews) || 0;
+      const rRev = parseInt(rItem.srsReviews) || 0;
+      const useLocalSrs = (lSrsTime !== rSrsTime) ? (lSrsTime > rSrsTime) : (lRev >= rRev);
 
-      const rawMergedText = (isLocalNewer ? (lItem.text || rItem.text || lItem.word || rItem.word) : (rItem.text || lItem.text || rItem.word || lItem.word)) || "";
+      // 创建时间保护：取真实最早的创建时间，稳固老词原始位置
+      const finalDate = (lCreate > 0 && rCreate > 0) ? Math.min(lCreate, rCreate) : (lCreate || rCreate || Date.now());
+      const finalSrsUpdatedAt = Math.max(parseTimestamp(lItem.srsUpdatedAt), parseTimestamp(rItem.srsUpdatedAt));
+
       const mergedWord = {
-        text: rawMergedText.toLowerCase().trim(),
+        text: k,
         trans: finalTrans,
-        phonetic: lItem.phonetic || rItem.phonetic || "",
+        phonetic: (isLocalNewer ? (lItem.phonetic || rItem.phonetic) : (rItem.phonetic || lItem.phonetic)) || "",
         context: finalContext,
         title: (isLocalNewer ? (lItem.title || rItem.title) : (rItem.title || lItem.title)) || "Web Article",
         url: (isLocalNewer ? (lItem.url || rItem.url) : (rItem.url || lItem.url)) || "",
-        date: finalDate, // 稳固老词原始位置，绝不因同步被冲顶
+        date: finalDate,
         updatedAt: Math.max(lUpdate, rUpdate) || Date.now(),
         notes: finalNotes,
-        srsLevel: Math.max(parseInt(lItem.srsLevel) || 0, parseInt(rItem.srsLevel) || 0),
-        srsNextReview: Math.max(lItem.srsNextReview || 0, rItem.srsNextReview || 0),
-        srsReviews: Math.max(lItem.srsReviews || 0, rItem.srsReviews || 0),
+        srsLevel: useLocalSrs ? (parseInt(lItem.srsLevel) || 0) : (parseInt(rItem.srsLevel) || 0),
+        srsNextReview: useLocalSrs ? (lItem.srsNextReview || 0) : (rItem.srsNextReview || 0),
+        srsReviews: useLocalSrs ? lRev : rRev,
         _uid: lItem._uid || rItem._uid || ('w_' + finalDate + '_' + Math.random().toString(36).slice(2, 9))
       };
+      if (finalSrsUpdatedAt > 0) {
+        mergedWord.srsUpdatedAt = finalSrsUpdatedAt;
+      }
 
       map.set(k, mergedWord);
     }
   });
 
-  // 按创建时间倒序排列（新词在前，老词在后，编辑单词不改变其创建时间与排序位置）
+  // 按创建时间倒序排列（新词在前，老词在后）
   const result = Array.from(map.values());
-  result.sort((a, b) => {
-    const dateA = a.date ? (typeof a.date === 'number' ? a.date : new Date(a.date).getTime()) : 0;
-    const dateB = b.date ? (typeof b.date === 'number' ? b.date : new Date(b.date).getTime()) : 0;
-    return dateB - dateA;
-  });
+  result.sort((a, b) => parseTimestamp(b.date) - parseTimestamp(a.date));
   return result;
 }
 
@@ -287,15 +440,7 @@ class WebDAVClient {
   async uploadDeletions(deletionsMap = {}) {
     await this.ensureDirectory();
     const url = this.getDeletionsUrl();
-    // 自动清理超过 60 天的过期墓碑，防止删除列表无限膨胀
-    const cleanMap = {};
-    const now = Date.now();
-    const SIXTY_DAYS = 60 * 24 * 60 * 60 * 1000;
-    for (const [k, ts] of Object.entries(deletionsMap || {})) {
-      if (typeof ts === 'number' && (now - ts < SIXTY_DAYS)) {
-        cleanMap[k] = ts;
-      }
-    }
+    const cleanMap = pruneDeletionsMap(deletionsMap);
     const jsonStr = JSON.stringify(cleanMap, null, 2);
     try {
       await fetchWithTimeout(url, {
@@ -323,24 +468,18 @@ class WebDAVClient {
     const remoteList = await this.downloadWords();
     const remoteDeletions = await this.downloadDeletions();
 
-    // 2. 双向合并删除墓碑表（保留最新删除时间戳）
+    // 2. 双向合并删除墓碑表（保留最新删除时间戳，2年长效保护）
     const mergedDeletions = Object.assign({}, remoteDeletions);
     for (const [k, ts] of Object.entries(localDeletions || {})) {
-      mergedDeletions[k] = Math.max(mergedDeletions[k] || 0, ts || 0);
+      const lk = k.toLowerCase().trim();
+      if (lk) mergedDeletions[lk] = Math.max(mergedDeletions[lk] || 0, ts || 0);
     }
 
-    // 3. 遵从墓碑规则与时间线的双向字段级深度合并
+    // 3. 遵从 CRDT 墓碑时间戳规则的双向字段级深度合并（可能会自动清除被重新收藏词的过期墓碑）
     const mergedList = this.mergeWords(localList || [], remoteList || [], mergedDeletions, lastSyncTime);
 
-    // 4. 智能差异校验 (Smart Dirty Check)：
-    // 只有当本地合并数据与云端真正存在新增、修改或删除差异时，才发起 PUT 上传！
-    // 彻底杜绝在数据未变更时盲目上传，100% 保护坚果云当月 1GB 免费上传流量
-    const isWordsChanged = (mergedList.length !== remoteList.length) || mergedList.some((w, i) => {
-      const rw = remoteList[i];
-      if (!rw) return true;
-      return (w.text !== rw.text) || (w.trans !== rw.trans) || (w.updatedAt !== rw.updatedAt) || (w.date !== rw.date);
-    });
-
+    // 4. 全字段精准脏检查 (Smart Dirty Check)
+    const isWordsChanged = hasVocabDiff(mergedList, remoteList);
     const isDeletionsChanged = Object.keys(mergedDeletions).length !== Object.keys(remoteDeletions).length ||
       Object.entries(mergedDeletions).some(([k, ts]) => remoteDeletions[k] !== ts);
 
@@ -458,7 +597,11 @@ class EudicSyncEngine {
     return Array.from(wordMap.values());
   }
 
-  // 4. 欧路生词比对当前词库，按 Antigravity 标准格式合并（单向拉取入库，新词排在最前）
+  // 4. 欧路生词比对当前词库，按 Antigravity 标准格式智能去重合并
+  // 核心防复活与防置顶机制：
+  // 1. 精确词 + 词根变体双重查重（如库中已有 scooter/crane/drip，绝不把欧路的 scooters/cranes/dripping 当新词重复入库）
+  // 2. 精确词 + 词根变体双重墓碑校验（仅当欧路真实 add_time 明确晚于删除时间 5 秒以上才允许重新收录）
+  // 3. 忠实保留欧路真实 add_time 作为创建时间，彻底杜绝历史老词被伪造为 Date.now() 强行冲顶
   mergeEudicWords(existingWords = [], eudicRawList = [], deletionsMap = {}) {
     const existingMap = new Map();
     existingWords.forEach(w => {
@@ -466,33 +609,14 @@ class EudicSyncEngine {
       if (k) existingMap.set(k, w);
     });
 
-    // 计算当前全库已有的最大时间戳，确保新从欧路拉取的词时间戳大于库中所有老词，排在最顶部
-    const maxExistingDate = existingWords.reduce((max, w) => {
-      const t = typeof w.date === 'number' ? w.date : (w.date ? new Date(w.date).getTime() : 0);
-      return Math.max(max, isNaN(t) ? 0 : t);
-    }, 0);
-    const baseTime = Math.max(Date.now(), maxExistingDate + 1000);
-
     const newItems = [];
+    const now = Date.now();
 
-    eudicRawList.forEach(item => {
+    eudicRawList.forEach((item, rawIdx) => {
       const wText = (item.word || item.text || item.key || "").trim();
       if (!wText) return;
       const k = wText.toLowerCase();
-
-      // 删除墓碑检测：若本地曾经删除过该词，检查欧路添加时间是否晚于删除时间
-      if (deletionsMap && deletionsMap[k]) {
-        const delTime = deletionsMap[k];
-        let isReAdded = false;
-        if (item.add_time) {
-          const addTime = new Date(item.add_time).getTime();
-          if (!isNaN(addTime) && addTime > delTime) {
-            isReAdded = true;
-            delete deletionsMap[k]; // 用户在欧路重新添加了该词，清除删除墓碑并正常收录
-          }
-        }
-        if (!isReAdded) return;
-      }
+      const baseForms = extractBaseForms(k);
 
       // 欧路官方 API 字段: phon, exp, context_line
       let p = (item.phon || item.phonetic || item.symbol || "").trim();
@@ -503,62 +627,83 @@ class EudicSyncEngine {
 
       let ctx = (item.context_line || item.context || item.sentence || "").replace(/<[^>]+>/g, '').trim();
 
-      if (!existingMap.has(k)) {
-        const newItem = {
-          text: wText.toLowerCase().trim(),
-          trans: exp || "暂无中文释义",
-          phonetic: cleanIPA(p),
-          context: ctx || "来自欧路词典同步",
-          title: "欧路词典 (Eudic)",
-          url: "https://dict.eudic.net",
-          date: 0,
-          updatedAt: Date.now(),
-          notes: "",
-          srsLevel: 0,
-          srsNextReview: 0,
-          srsReviews: 0,
-          _uid: "",
-          _eudicAddTime: item.add_time ? new Date(item.add_time).getTime() : 0
-        };
-        newItems.push(newItem);
-        existingMap.set(k, newItem);
-      } else {
-        // 核心保护：若库中已有该词，仅安全补充缺失字段，绝对不覆盖用户修改过的释义、例句与原有创建时间
-        const oldItem = existingMap.get(k);
-        if (oldItem) {
-          if (!oldItem.phonetic && p) {
-            oldItem.phonetic = cleanIPA(p);
-          }
-          const hasOldCtx = oldItem.context && oldItem.context.trim() && oldItem.context !== "来自欧路词典同步" && oldItem.context !== "暂无上下文例句";
-          if (!hasOldCtx && ctx) {
-            oldItem.context = ctx;
-          }
-          const hasOldTrans = oldItem.trans && oldItem.trans.trim() && oldItem.trans !== "暂无中文释义" && oldItem.trans !== "暂无释义";
-          if (!hasOldTrans && exp) {
-            oldItem.trans = exp;
+      // 1. 查重：精确匹配或词根原型匹配（如 scooters -> scooter, cranes -> crane, dripping -> drip）
+      let matchedExisting = existingMap.get(k) || null;
+      if (!matchedExisting && baseForms.length > 1) {
+        for (const bf of baseForms) {
+          if (existingMap.has(bf)) {
+            matchedExisting = existingMap.get(bf);
+            break;
           }
         }
       }
+
+      if (matchedExisting) {
+        // 核心保护：库中已有该词或其原型，仅安全补充缺失字段，绝不重复建词或篡改创建时间
+        if (!matchedExisting.phonetic && p) {
+          matchedExisting.phonetic = cleanIPA(p);
+        }
+        const hasOldCtx = matchedExisting.context && matchedExisting.context.trim() && matchedExisting.context !== "来自欧路词典同步" && matchedExisting.context !== "暂无上下文例句";
+        if (!hasOldCtx && ctx) {
+          matchedExisting.context = ctx;
+        }
+        const hasOldTrans = matchedExisting.trans && matchedExisting.trans.trim() && matchedExisting.trans !== "暂无中文释义" && matchedExisting.trans !== "暂无释义";
+        if (!hasOldTrans && exp) {
+          matchedExisting.trans = exp;
+        }
+        return;
+      }
+
+      // 2. 删除墓碑检测（同时检测原词与所有词根变体）
+      let maxDelTime = 0;
+      if (deletionsMap) {
+        for (const bf of baseForms) {
+          if (deletionsMap[bf] && deletionsMap[bf] > maxDelTime) {
+            maxDelTime = deletionsMap[bf];
+          }
+        }
+      }
+      const addTime = parseTimestamp(item.add_time);
+
+      if (maxDelTime > 0) {
+        // 仅当欧路拥有明确且严格晚于删除时间（含 5 秒时钟偏移缓冲）的 add_time 时，才视为用户主动重新添加
+        if (addTime > 0 && addTime > maxDelTime + 5000) {
+          for (const bf of baseForms) {
+            if (deletionsMap[bf]) delete deletionsMap[bf];
+          }
+        } else {
+          return;
+        }
+      }
+
+      // 3. 忠实使用欧路真实添加时间（无有效 add_time 时才退回当前时间），避免历史旧词强行置顶
+      const finalItemDate = (addTime > 0 && addTime <= now + 60000) ? addTime : (now - rawIdx);
+      const newItem = {
+        text: k,
+        trans: exp || "暂无中文释义",
+        phonetic: cleanIPA(p),
+        context: ctx || "来自欧路词典同步",
+        title: "欧路词典 (Eudic)",
+        url: "https://dict.eudic.net",
+        date: finalItemDate,
+        updatedAt: Math.max(finalItemDate, now),
+        notes: "",
+        srsLevel: 0,
+        srsNextReview: 0,
+        srsReviews: 0,
+        _uid: 'w_' + finalItemDate + '_' + Math.random().toString(36).slice(2, 9)
+      };
+      newItems.push(newItem);
+      existingMap.set(k, newItem);
     });
 
-    // 将新发现的欧路生词按在欧路中的添加时间降序排列（最新查词排在最前）
-    newItems.sort((a, b) => (b._eudicAddTime || 0) - (a._eudicAddTime || 0));
-
-    // 为所有新词赋予递增的顶端时间戳：最新查词获得最高的时间戳，排在列表第 1 位
-    const totalNew = newItems.length;
-    newItems.forEach((item, idx) => {
-      const itemDate = baseTime + (totalNew - idx) * 1000;
-      item.date = itemDate;
-      item._uid = 'w_' + itemDate + '_' + Math.random().toString(36).slice(2, 9);
-      delete item._eudicAddTime;
-    });
-
-    // 新词排在最前
+    // 按真实创建时间倒序排列（保持与全库统一排序，彻底消除伪造时间戳置顶问题）
     const resultList = [...newItems, ...existingWords];
+    resultList.sort((a, b) => parseTimestamp(b.date) - parseTimestamp(a.date));
 
     return {
       mergedList: resultList,
-      newAddedCount: totalNew,
+      newAddedCount: newItems.length,
       totalEudicScanned: eudicRawList.length,
       deletionsMap: deletionsMap
     };
@@ -870,16 +1015,9 @@ class GiteeSyncClient {
     return await this.saveFile(this.filePath, jsonStr, sha, msg);
   }
 
-  // 6. 上传删除墓碑表
+  // 6. 上传删除墓碑表（2 年长效保护）
   async uploadDeletions(deletionsMap = {}, sha = null) {
-    const cleanMap = {};
-    const now = Date.now();
-    const SIXTY_DAYS = 60 * 24 * 60 * 60 * 1000;
-    for (const [k, ts] of Object.entries(deletionsMap || {})) {
-      if (typeof ts === 'number' && (now - ts < SIXTY_DAYS)) {
-        cleanMap[k] = ts;
-      }
-    }
+    const cleanMap = pruneDeletionsMap(deletionsMap);
     const jsonStr = JSON.stringify(cleanMap, null, 2);
     const msg = `Antigravity Tombstones: ${Object.keys(cleanMap).length} items [skip ci]`;
     try {
@@ -891,7 +1029,7 @@ class GiteeSyncClient {
     }
   }
 
-  // 7. 执行完整的遵从墓碑规则的双向增量同步
+  // 7. 执行完整的遵从 CRDT 墓碑规则的双向增量同步
   async performSync(localList = [], localDeletions = {}, lastSyncTime = 0) {
     // 1. 获取远端数据
     const remoteWordsRes = await this.downloadWords();
@@ -902,22 +1040,18 @@ class GiteeSyncClient {
     const remoteDeletions = remoteDeletionsRes.deletions || {};
     let delSha = remoteDeletionsRes.sha;
 
-    // 2. 双向合并删除墓碑表
+    // 2. 双向合并删除墓碑表（归一化小写 key，保留最新删除时间戳）
     const mergedDeletions = Object.assign({}, remoteDeletions);
     for (const [k, ts] of Object.entries(localDeletions || {})) {
-      mergedDeletions[k] = Math.max(mergedDeletions[k] || 0, ts || 0);
+      const lk = k.toLowerCase().trim();
+      if (lk) mergedDeletions[lk] = Math.max(mergedDeletions[lk] || 0, ts || 0);
     }
 
-    // 3. 遵从墓碑规则与时间线的双向字段级深度合并
+    // 3. 遵从 CRDT 墓碑时间戳规则的双向字段级深度合并
     const mergedList = mergeVocabLists(localList || [], remoteList || [], mergedDeletions, lastSyncTime);
 
-    // 4. Smart Dirty Check（智能脏检查，数据未变时绝不发起写入 commit）
-    const isWordsChanged = (mergedList.length !== remoteList.length) || mergedList.some((w, i) => {
-      const rw = remoteList[i];
-      if (!rw) return true;
-      return (w.text !== rw.text) || (w.trans !== rw.trans) || (w.updatedAt !== rw.updatedAt) || (w.date !== rw.date);
-    });
-
+    // 4. 全字段精准脏检查（覆盖 SRS、笔记、例句、释义等所有字段）
+    const isWordsChanged = hasVocabDiff(mergedList, remoteList);
     const isDeletionsChanged = Object.keys(mergedDeletions).length !== Object.keys(remoteDeletions).length ||
       Object.entries(mergedDeletions).some(([k, ts]) => remoteDeletions[k] !== ts);
 
@@ -939,5 +1073,5 @@ class GiteeSyncClient {
 }
 
 if (typeof module !== 'undefined') {
-  module.exports = { WebDAVClient, EudicSyncEngine, GiteeSyncClient, mergeVocabLists, utf8ToBase64, base64ToUtf8 };
+  module.exports = { WebDAVClient, EudicSyncEngine, GiteeSyncClient, SyncLock, mergeVocabLists, extractBaseForms, hasVocabDiff, pruneDeletionsMap, utf8ToBase64, base64ToUtf8 };
 }

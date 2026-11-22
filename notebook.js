@@ -1317,16 +1317,23 @@ async function doFullSync(notifyUser = false) {
     console.log("已有同步任务正在进行中，跳过重复触发");
     return;
   }
+  const lockAcquired = (typeof SyncLock !== 'undefined') ? await SyncLock.acquire('notebook') : true;
+  if (!lockAcquired) {
+    console.log("后台正在执行同步任务，跳过重复并发触发");
+    if (notifyUser) showToast('🔄 后台正在同步中，请稍候...', 'info', 2000);
+    return;
+  }
   isFullSyncing = true;
   updateSyncBadge('syncing', '正在同步中...');
 
-  // 看门狗超时保护：即使遇到极端断网或服务器假死，在 Web 端 8 秒（扩展端 15 秒）强制重置状态，绝不卡死
+  // 看门狗超时保护：即使遇到极端断网或服务器假死，强制重置状态并释放锁，绝不卡死
   const isWebEnv = !window.chrome?.runtime?.id || (typeof window !== 'undefined' && window.location.protocol.startsWith('http'));
-  const timeoutLimit = isWebEnv ? 8000 : 15000;
+  const timeoutLimit = isWebEnv ? 15000 : 25000;
   const watchdogTimer = setTimeout(() => {
     if (isFullSyncing) {
       console.warn("同步超时触发，重置状态");
       isFullSyncing = false;
+      if (typeof SyncLock !== 'undefined') SyncLock.release();
       updateSyncBadge('disconnected', '同步超时');
       if (notifyUser) showToast('⚠️ 网络请求超时，请检查网络或 Gitee/坚果云配置', 'warning', 4000);
     }
@@ -1465,17 +1472,28 @@ async function doFullSync(notifyUser = false) {
             updateStats();
           }
 
-          // 将欧路新入库的词立即推送到云端（Gitee / WebDAV），让其他设备无缝同步
+          // 将欧路新入库的词与更新后的墓碑通过标准 performSync 安全回写云端（带 SHA 校验与并发冲突保护）
+          const finalDelMap = deletionsMap || activeDeletions;
           if (giteeClient) {
             try {
-              await giteeClient.uploadWords(currentWords);
+              const gRes = await giteeClient.performSync(currentWords, finalDelMap, Date.now());
+              currentWords = gRes.mergedList;
+              giteeSuccessCount = currentWords.length;
+              await new Promise(resolve => {
+                chrome.storage.local.set({ savedWords: currentWords, deletedWords: gRes.mergedDeletions, lastGiteeSyncTime: gRes.syncTime }, resolve);
+              });
             } catch (e) {
               console.warn("欧路新词同步上传 Gitee 告警:", e);
             }
           }
           if (webdavClient && !isWebEnv) {
             try {
-              await webdavClient.uploadWords(currentWords);
+              const wRes = await webdavClient.performSync(currentWords, finalDelMap, Date.now());
+              currentWords = wRes.mergedList;
+              webdavSuccessCount = currentWords.length;
+              await new Promise(resolve => {
+                chrome.storage.local.set({ savedWords: currentWords, deletedWords: wRes.mergedDeletions, lastWebDAVSyncTime: wRes.syncTime }, resolve);
+              });
             } catch (e) {
               console.warn("欧路新词同步上传 WebDAV 告警:", e);
             }
@@ -1571,6 +1589,7 @@ async function doFullSync(notifyUser = false) {
     clearTimeout(watchdogTimer);
     isFullSyncing = false;
     window.__lastSyncAttemptTime = Date.now();
+    if (typeof SyncLock !== 'undefined') await SyncLock.release();
   }
 }
 
@@ -1652,6 +1671,7 @@ function setWordMastery(targetUid, targetLevel) {
   const item = currentWords.find(w => (targetUid && w._uid) ? w._uid === targetUid : (w.text || w.word || "").toLowerCase().trim() === (targetUid || "").toLowerCase().trim());
   if (!item) return;
 
+  const nowTs = Date.now();
   if (targetLevel === -1) {
     item.srsLevel = 0;
     item.srsReviews = 0;
@@ -1659,8 +1679,10 @@ function setWordMastery(targetUid, targetLevel) {
   } else {
     item.srsLevel = targetLevel;
     item.srsReviews = Math.max(1, (parseInt(item.srsReviews) || 0) + 1);
-    item.srsNextReview = targetLevel === 0 ? 0 : Date.now() + (targetLevel * 24 * 3600 * 1000);
+    item.srsNextReview = targetLevel === 0 ? 0 : nowTs + (targetLevel * 24 * 3600 * 1000);
   }
+  item.updatedAt = nowTs;
+  item.srsUpdatedAt = nowTs;
 
   chrome.storage.local.set({ savedWords: currentWords }, () => {
     applyFilter();
@@ -2837,9 +2859,12 @@ function handleSRSFeedback(rating) {
 
   batchStats.completedCount++;
 
+  const nowTs = Date.now();
   item.srsLevel = newLevel;
-  item.srsNextReview = Date.now() + intervalDays * 24 * 3600 * 1000;
+  item.srsNextReview = nowTs + intervalDays * 24 * 3600 * 1000;
   item.srsReviews = (item.srsReviews || 0) + 1;
+  item.updatedAt = nowTs;
+  item.srsUpdatedAt = nowTs;
 
   // 同步更新主词库中的该词
   const realIdx = currentWords.findIndex(w => (w.text || w.word) === (item.text || item.word));

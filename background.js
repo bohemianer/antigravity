@@ -735,107 +735,127 @@ async function smartLookup(text) {
   }
 }
 
-async function autoSyncWebDAV() {
-  return new Promise((resolve) => {
-    chrome.storage.sync.get({ webdavConfig: null }, async (res) => {
-      const cfg = res.webdavConfig;
-      if (cfg && cfg.enabled && cfg.username && cfg.password) {
-        try {
-          chrome.storage.local.get({ savedWords: [], deletedWords: {}, lastWebDAVSyncTime: 0 }, async (delRes) => {
-            const list = delRes.savedWords || [];
-            const client = new WebDAVClient(cfg);
-            const { mergedList, mergedDeletions, syncTime } = await client.performSync(list, delRes.deletedWords || {}, delRes.lastWebDAVSyncTime || 0);
-            chrome.storage.local.set({
-              savedWords: mergedList,
-              deletedWords: mergedDeletions,
-              lastWebDAVSyncTime: syncTime || Date.now()
-            }, () => resolve(true));
-          });
-        } catch (err) {
-          console.warn("WebDAV Auto Sync warning:", err);
-          resolve(false);
-        }
-      } else {
-        resolve(false);
-      }
+function storageLocalGet(defaults) {
+  return new Promise(resolve => chrome.storage.local.get(defaults, resolve));
+}
+function storageLocalSet(items) {
+  return new Promise(resolve => chrome.storage.local.set(items, resolve));
+}
+function storageSyncGet(defaults) {
+  return new Promise(resolve => chrome.storage.sync.get(defaults, resolve));
+}
+
+async function syncGiteeOnce() {
+  const { giteeConfig: cfg } = await storageSyncGet({ giteeConfig: null });
+  if (!cfg || !cfg.enabled || !cfg.owner || !cfg.repo || !cfg.token) return false;
+  try {
+    const localRes = await storageLocalGet({ savedWords: [], deletedWords: {}, lastGiteeSyncTime: 0 });
+    const client = new GiteeSyncClient(cfg);
+    const { mergedList, mergedDeletions, syncTime } = await client.performSync(
+      localRes.savedWords || [],
+      localRes.deletedWords || {},
+      localRes.lastGiteeSyncTime || 0
+    );
+    await storageLocalSet({
+      savedWords: mergedList,
+      deletedWords: mergedDeletions,
+      lastGiteeSyncTime: syncTime || Date.now()
     });
-  });
-}
-
-let giteeSyncDebounceTimer = null;
-function scheduleGiteeSync(delayMs = 20000) {
-  if (giteeSyncDebounceTimer) clearTimeout(giteeSyncDebounceTimer);
-  giteeSyncDebounceTimer = setTimeout(() => {
-    autoSyncGitee();
-  }, delayMs);
-}
-
-async function autoSyncGitee() {
-  return new Promise((resolve) => {
-    chrome.storage.sync.get({ giteeConfig: null }, async (res) => {
-      const cfg = res.giteeConfig;
-      if (cfg && cfg.enabled && cfg.owner && cfg.repo && cfg.token) {
-        try {
-          chrome.storage.local.get({ deletedWords: {}, lastGiteeSyncTime: 0, savedWords: [] }, async (delRes) => {
-            const list = delRes.savedWords || [];
-            const client = new GiteeSyncClient(cfg);
-            const { mergedList, mergedDeletions, syncTime } = await client.performSync(list, delRes.deletedWords || {}, delRes.lastGiteeSyncTime || 0);
-            chrome.storage.local.set({
-              savedWords: mergedList,
-              deletedWords: mergedDeletions,
-              lastGiteeSyncTime: syncTime || Date.now()
-            }, () => resolve(true));
-          });
-        } catch (err) {
-          console.warn("Gitee Auto Sync warning:", err);
-          resolve(false);
-        }
-      } else {
-        resolve(false);
-      }
-    });
-  });
-}
-
-// 核心【云端优先】主控流程：必须等待云端全量合并完成后，再运行欧路补全
-async function autoSyncAll(isDebounce = false) {
-  if (isDebounce) {
-    scheduleGiteeSync(20000);
-    autoSyncWebDAV();
-  } else {
-    try {
-      await Promise.allSettled([autoSyncWebDAV(), autoSyncGitee()]);
-    } catch (e) {}
+    return true;
+  } catch (err) {
+    console.warn("Gitee Auto Sync warning:", err);
+    return false;
   }
 }
 
-async function autoSyncEudic() {
-  chrome.storage.sync.get({ eudicToken: '' }, async (r) => {
-    const token = (r.eudicToken || '').trim();
-    if (!token) return;
-    try {
-      // 1. 先确保拉取云端（Gitee / WebDAV）最新词库，彻底杜绝落后电脑拿着空/旧本地库误判欧路词为“新词”
-      await autoSyncAll(false);
+async function syncWebDAVOnce() {
+  const { webdavConfig: cfg } = await storageSyncGet({ webdavConfig: null });
+  if (!cfg || !cfg.enabled || !cfg.username || !cfg.password) return false;
+  try {
+    const localRes = await storageLocalGet({ savedWords: [], deletedWords: {}, lastWebDAVSyncTime: 0 });
+    const client = new WebDAVClient(cfg);
+    const { mergedList, mergedDeletions, syncTime } = await client.performSync(
+      localRes.savedWords || [],
+      localRes.deletedWords || {},
+      localRes.lastWebDAVSyncTime || 0
+    );
+    await storageLocalSet({
+      savedWords: mergedList,
+      deletedWords: mergedDeletions,
+      lastWebDAVSyncTime: syncTime || Date.now()
+    });
+    return true;
+  } catch (err) {
+    console.warn("WebDAV Auto Sync warning:", err);
+    return false;
+  }
+}
 
-      chrome.storage.local.get({ savedWords: [], deletedWords: {} }, async (localRes) => {
-        const currentList = localRes.savedWords || [];
-        const deletions = Object.assign({}, localRes.deletedWords || {});
-        const engine = new EudicSyncEngine(token);
-        const eudicWords = await engine.fetchAllCategoriesAndWords();
-        const { mergedList, newAddedCount, deletionsMap } = engine.mergeEudicWords(currentList, eudicWords, deletions);
+let unifiedSyncInFlight = false;
+let unifiedSyncDebounceTimer = null;
 
-        if (newAddedCount > 0) {
-          chrome.storage.local.set({ savedWords: mergedList, deletedWords: deletionsMap || deletions }, () => {
-            console.log(`[Eudic AutoSync] 成功从欧路同步新增 ${newAddedCount} 个生词，总计 ${mergedList.length} 词`);
-            // 新词入库后，立即推送到云端（Gitee / 坚果云）
-            autoSyncAll(false);
-          });
+// 核心【单写者串行 + 分布式租约锁】多端同步管线：
+// 严格顺序：Gitee -> WebDAV -> (可选) Eudic -> 若有新增再回写云端
+// 彻底杜绝多云并行竞态覆盖与脑裂问题
+async function runUnifiedSync({ includeEudic = false } = {}) {
+  if (unifiedSyncInFlight) return false;
+  const acquired = await SyncLock.acquire('background');
+  if (!acquired) return false;
+
+  unifiedSyncInFlight = true;
+  try {
+    // 1. 云端优先：严格串行拉取与合并（绝不并行覆盖 storage）
+    await syncGiteeOnce();
+    await syncWebDAVOnce();
+
+    // 2. 欧路增量补全（仅在拉取完最新云端词库与墓碑后执行）
+    if (includeEudic) {
+      const { eudicToken } = await storageSyncGet({ eudicToken: '' });
+      const token = (eudicToken || '').trim();
+      if (token) {
+        try {
+          const localRes = await storageLocalGet({ savedWords: [], deletedWords: {} });
+          const currentList = localRes.savedWords || [];
+          const deletions = Object.assign({}, localRes.deletedWords || {});
+          const engine = new EudicSyncEngine(token);
+          const eudicWords = await engine.fetchAllCategoriesAndWords();
+          const { mergedList, newAddedCount, deletionsMap } = engine.mergeEudicWords(currentList, eudicWords, deletions);
+
+          if (newAddedCount > 0) {
+            await storageLocalSet({
+              savedWords: mergedList,
+              deletedWords: deletionsMap || deletions
+            });
+            console.log(`[Eudic AutoSync] 新增 ${newAddedCount} 个生词，总计 ${mergedList.length} 词`);
+            // 通过标准 performSync 安全回写云端（带 SHA 与墓碑同步）
+            await syncGiteeOnce();
+            await syncWebDAVOnce();
+          }
+        } catch (e) {
+          console.warn("Eudic auto sync warning:", e);
         }
-      });
-    } catch (e) {
-      console.warn("Eudic auto sync warning:", e);
+      }
     }
-  });
+    return true;
+  } finally {
+    unifiedSyncInFlight = false;
+    await SyncLock.release();
+  }
+}
+
+function autoSyncAll(isDebounce = false) {
+  if (isDebounce) {
+    if (unifiedSyncDebounceTimer) clearTimeout(unifiedSyncDebounceTimer);
+    unifiedSyncDebounceTimer = setTimeout(() => {
+      runUnifiedSync({ includeEudic: false });
+    }, 15000);
+    return Promise.resolve(true);
+  }
+  return runUnifiedSync({ includeEudic: false });
+}
+
+function autoSyncEudic() {
+  return runUnifiedSync({ includeEudic: true });
 }
 
 chrome.runtime.onMessage.addListener((request, sender, sendResponse) => {
@@ -1122,28 +1142,25 @@ chrome.runtime.onMessage.addListener((request, sender, sendResponse) => {
   }
 });
 
-// 后台周期性静默同步 (每 30 分钟自动与 Gitee、坚果云及欧路词典核对拉取新词)
+// 后台周期性静默同步 (每 30 分钟单管线串行同步 Gitee -> WebDAV -> 欧路)
 try {
   if (chrome.alarms) {
     chrome.alarms.create('antigravity_auto_sync', { periodInMinutes: 30 });
     chrome.alarms.onAlarm.addListener((alarm) => {
       if (alarm.name === 'antigravity_auto_sync') {
-        autoSyncAll(false);
-        autoSyncEudic();
+        runUnifiedSync({ includeEudic: true });
       }
     });
   }
 } catch (e) {}
 
-// 浏览器启动 / 插件安装初始化时发起一次静默同步
+// 浏览器启动 / 插件安装初始化时发起一次串行静默同步
 chrome.runtime.onInstalled.addListener(() => {
-  autoSyncAll(false);
-  autoSyncEudic();
+  runUnifiedSync({ includeEudic: true });
 });
 
 if (chrome.runtime.onStartup) {
   chrome.runtime.onStartup.addListener(() => {
-    autoSyncAll(false);
-    autoSyncEudic();
+    runUnifiedSync({ includeEudic: true });
   });
 }
