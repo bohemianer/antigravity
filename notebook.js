@@ -1938,6 +1938,7 @@ function renderList(list, query = "") {
 // ---------------- 艾宾浩斯交互闪卡系统 (SM-2 SRS + 定量组自测) ----------------
 let currentBatchSize = '20'; // 10, 20, 50, all
 let batchStats = { forgot: 0, hard: 0, good: 0, completedCount: 0 };
+let batchRatedMap = new Map(); // 按词条唯一键去重记录本组各词最终打分 (1|2|3)，防止回看重评或双击导致重复计数提前结束
 let batchTotalTarget = 20;
 
 function sanitizeTranslationText(rawText) {
@@ -2202,8 +2203,9 @@ function updateFlashcardList(resetIndex = false) {
   if (barUnrevealed) barUnrevealed.style.display = 'flex';
   if (barRevealed) barRevealed.style.display = 'none';
 
-  // 重置统计数据
+  // 重置统计数据与单词去重打分表
   batchStats = { forgot: 0, hard: 0, good: 0, completedCount: 0 };
+  batchRatedMap = new Map();
 
   // 核心修复：闪卡自测池仅受熟练度（SRS）筛选器控制，绝不受顶部搜索框临时检索词干扰，保障艾宾浩斯组卷完整
   let pool = currentWords.filter(item => {
@@ -2792,6 +2794,14 @@ function showBatchSummary() {
     document.getElementById('statGoodCount').innerText = batchStats.good.toString();
     document.getElementById('summarySubtitle').innerText = `您已完成本组 ${batchTotalTarget} 个单词的艾宾浩斯强化自测！`;
 
+    // 同步满格更新顶部进度条（确保结算时显示 50 / 50 与 100%）
+    const curIdxEl = document.getElementById('cardCurrentIndex');
+    const totalEl = document.getElementById('cardTotalCount');
+    const fillEl = document.getElementById('cardProgressFill');
+    if (curIdxEl) curIdxEl.innerText = batchTotalTarget.toString();
+    if (totalEl) totalEl.innerText = batchTotalTarget.toString();
+    if (fillEl) fillEl.style.width = '100%';
+
     // 绽放 Apple 级五彩礼花微动效与连击庆祝音
     SoundFx.playStreak();
     triggerConfetti();
@@ -2843,21 +2853,33 @@ function handleSRSFeedback(rating) {
   if (rating === 1) { // 忘了
     newLevel = 0;
     intervalDays = 0.5;
-    batchStats.forgot++;
     SoundFx.playForgot();
   } else if (rating === 2) { // 模糊
     newLevel = Math.max(1, currentLevel);
     intervalDays = 1;
-    batchStats.hard++;
     SoundFx.playHard();
   } else if (rating === 3) { // 熟练
     newLevel = Math.min(3, currentLevel + 1);
     intervalDays = newLevel === 3 ? 7 : (newLevel === 2 ? 3 : 1);
-    batchStats.good++;
     SoundFx.playSuccess();
   }
 
-  batchStats.completedCount++;
+  // 按单词唯一键去重记录本组打分：回退重评同一张卡会覆盖更新该词分数，绝不重复叠加 completedCount 导致提前结束
+  const getCardBatchKey = (c) => (c && c._uid) ? c._uid : ((c && (c.text || c.word)) || "").toLowerCase().trim();
+  const cardKey = getCardBatchKey(item);
+  if (cardKey) {
+    batchRatedMap.set(cardKey, rating);
+  }
+  let forgotCnt = 0, hardCnt = 0, goodCnt = 0;
+  for (const r of batchRatedMap.values()) {
+    if (r === 1) forgotCnt++;
+    else if (r === 2) hardCnt++;
+    else if (r === 3) goodCnt++;
+  }
+  batchStats.forgot = forgotCnt;
+  batchStats.hard = hardCnt;
+  batchStats.good = goodCnt;
+  batchStats.completedCount = batchRatedMap.size;
 
   const nowTs = Date.now();
   item.srsLevel = newLevel;
@@ -2891,8 +2913,17 @@ function handleSRSFeedback(rating) {
     return;
   }
 
-  // 平滑切换到下一张
-  cardIndex = (cardIndex + 1) % cardList.length;
+  // 平滑切换到下一张尚未打分的卡片（避免跳过末尾未背词，确保整组 50 词全部背完）
+  let nextIdx = (cardIndex + 1) % cardList.length;
+  for (let step = 1; step <= cardList.length; step++) {
+    const candidate = (cardIndex + step) % cardList.length;
+    const cKey = getCardBatchKey(cardList[candidate]);
+    if (cKey && !batchRatedMap.has(cKey)) {
+      nextIdx = candidate;
+      break;
+    }
+  }
+  cardIndex = nextIdx;
   if (isStealthMode) {
     renderStealthCard();
   } else {
