@@ -138,6 +138,9 @@ function hasVocabDiff(mergedList = [], remoteList = []) {
       (parseInt(w.srsLevel) || 0) !== (parseInt(rw.srsLevel) || 0) ||
       (parseInt(w.srsReviews) || 0) !== (parseInt(rw.srsReviews) || 0) ||
       (w.srsNextReview || 0) !== (rw.srsNextReview || 0) ||
+      (parseFloat(w.srsEase) || 2.5) !== (parseFloat(rw.srsEase) || 2.5) ||
+      (parseFloat(w.srsInterval) || 0) !== (parseFloat(rw.srsInterval) || 0) ||
+      (parseInt(w.srsLapses) || 0) !== (parseInt(rw.srsLapses) || 0) ||
       (w.updatedAt || 0) !== (rw.updatedAt || 0) ||
       (w.date || 0) !== (rw.date || 0)
     ) {
@@ -285,6 +288,9 @@ function mergeVocabLists(localList = [], remoteList = [], deletionsMap = {}, las
         srsLevel: useLocalSrs ? (parseInt(lItem.srsLevel) || 0) : (parseInt(rItem.srsLevel) || 0),
         srsNextReview: useLocalSrs ? (lItem.srsNextReview || 0) : (rItem.srsNextReview || 0),
         srsReviews: useLocalSrs ? lRev : rRev,
+        srsEase: useLocalSrs ? (parseFloat(lItem.srsEase) || parseFloat(rItem.srsEase) || 2.5) : (parseFloat(rItem.srsEase) || parseFloat(lItem.srsEase) || 2.5),
+        srsInterval: useLocalSrs ? (parseFloat(lItem.srsInterval) || 0) : (parseFloat(rItem.srsInterval) || 0),
+        srsLapses: Math.max(parseInt(lItem.srsLapses) || 0, parseInt(rItem.srsLapses) || 0),
         _uid: lItem._uid || rItem._uid || ('w_' + finalDate + '_' + Math.random().toString(36).slice(2, 9))
       };
       if (finalSrsUpdatedAt > 0) {

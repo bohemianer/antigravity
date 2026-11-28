@@ -1258,6 +1258,8 @@ function highlightWordInSentence(sentence, word) {
 // 艾宾浩斯记忆等级标签
 function getSrsInfo(level = 0) {
   const lv = parseInt(level) || 0;
+  if (lv >= 5) return { class: "srs-level-3", label: "已精通", days: 60 };
+  if (lv === 4) return { class: "srs-level-3", label: "深度掌握", days: 20 };
   switch (lv) {
     case 3:
       return { class: "srs-level-3", label: "熟练掌握", days: 7 };
@@ -1939,6 +1941,9 @@ function renderList(list, query = "") {
 let currentBatchSize = '20'; // 10, 20, 50, all
 let batchStats = { forgot: 0, hard: 0, good: 0, completedCount: 0 };
 let batchRatedMap = new Map(); // 按词条唯一键去重记录本组各词最终打分 (1|2|3)，防止回看重评或双击导致重复计数提前结束
+let batchRequeueSet = new Set(); // 本组内点了「忘了」需要当场回炉巩固的词条集合
+let batchRequeueCounts = new Map(); // 每个词本组回炉次数（上限 2 次，防止无限死循环）
+let batchInitialRatingMap = new Map(); // 记录每个词本组首次打分，确保结算统计真实反映初始记忆状况
 let batchTotalTarget = 20;
 
 function sanitizeTranslationText(rawText) {
@@ -2077,27 +2082,91 @@ function formatTransHtml(s) {
 
 let sessionTestedWordKeys = new Set(); // 记录当前会话已测试词汇，避免多组自测时频繁重复
 
+// 简化版 FSRS / SM-2 动态记忆调度算法（支持 5 级精通、动态难度因子 ease、最高 180 天长周期）
+function computeNextSRS(item, rating, now = Date.now()) {
+  const lv = parseInt(item.srsLevel) || 0;
+  const rawEase = parseFloat(item.srsEase);
+  const ease = (!isNaN(rawEase) && rawEase >= 1.3 && rawEase <= 3.0) ? rawEase : 2.5;
+  const prevInterval = parseFloat(item.srsInterval) || (lv >= 3 ? 7 : (lv === 2 ? 3 : (lv === 1 ? 1 : 0)));
+  const lapses = parseInt(item.srsLapses) || 0;
+
+  let newLevel = lv;
+  let newEase = ease;
+  let newInterval = 1;
+  let newLapses = lapses;
+
+  if (rating === 1) {
+    // 忘了：归零强化，下调难度因子，增加遗忘计数，12 小时后到期
+    newLevel = 0;
+    newEase = Math.max(1.3, +(ease - 0.2).toFixed(2));
+    newInterval = 0.5;
+    newLapses = lapses + 1;
+  } else if (rating === 2) {
+    // 模糊：维持/微升等级，难度因子略降，间隔温和延长 ×1.2
+    newLevel = Math.min(4, Math.max(1, lv));
+    newEase = Math.max(1.3, +(ease - 0.1).toFixed(2));
+    newInterval = prevInterval > 0 ? Math.min(90, +(Math.max(1, prevInterval * 1.2)).toFixed(1)) : 1;
+  } else if (rating === 3) {
+    // 熟练：解锁 5 级精通体系，难度因子上调，间隔按 SM-2 指数拉长（1 -> 3 -> ~8 -> ~20 -> ~50 -> 180天）
+    newLevel = Math.min(5, lv + 1);
+    newEase = Math.min(3.0, +(ease + 0.1).toFixed(2));
+    if (newLevel === 1) {
+      newInterval = 1;
+    } else if (newLevel === 2) {
+      newInterval = 3;
+    } else {
+      newInterval = Math.min(180, Math.round(Math.max(3, prevInterval) * newEase));
+    }
+  }
+
+  return {
+    srsLevel: newLevel,
+    srsEase: newEase,
+    srsInterval: newInterval,
+    srsLapses: newLapses,
+    srsNextReview: now + newInterval * 24 * 3600 * 1000
+  };
+}
+
+// 计算单条词卡的相对遗忘紧迫度（结合相对逾期率 overdueDays / interval、顽固易忘词加权与跨设备冷却）
 function calculateMemoryUrgency(item, now) {
   const lv = parseInt(item.srsLevel) || 0;
   const nextRev = parseInt(item.srsNextReview) || 0;
+  const reviews = parseInt(item.srsReviews) || 0;
+  const lapses = parseInt(item.srsLapses) || 0;
+  const interval = parseFloat(item.srsInterval) || (lv >= 3 ? 7 : (lv === 2 ? 3 : 1));
   const date = item.date ? (typeof item.date === 'number' ? item.date : new Date(item.date).getTime()) : 0;
   const ageDays = Math.max(0, (now - date) / (86400 * 1000));
+  const lastRevAt = parseInt(item.srsUpdatedAt) || 0;
+  const hoursSinceRev = lastRevAt > 0 ? (now - lastRevAt) / (3600 * 1000) : 9999;
 
   let score = 0;
   if (lv > 0 && nextRev > 0 && now >= nextRev) {
-    // 1. 到期未复习词：遗忘临界点，最高优先级
+    // 1. 到期未复习词：按「相对逾期率 overdueDays / interval」排序，短间隔逾期词遗忘风险最高
     const overdueDays = (now - nextRev) / (86400 * 1000);
-    score = 2000 + overdueDays * 25;
+    const overdueRatio = overdueDays / Math.max(0.5, interval);
+    score = 2000 + Math.min(overdueRatio, 20) * 120 + Math.min(overdueDays, 60) * 8 + Math.min(lapses, 8) * 40;
   } else if (lv === 0) {
-    // 2. 零熟练度生词：越早收录越容易彻底遗忘，给予极高抢救权重
-    score = 1000 + ageDays * 8 - (parseInt(item.srsReviews) || 0) * 40;
+    // 2. 零熟练度生词：修复权重倒挂！屡背屡忘的顽固易忘词（lapses > 0 或多次复习仍为 lv0）获得更高抢救权重
+    const leechCount = lapses > 0 ? lapses : reviews;
+    if (leechCount > 0) {
+      score = 1250 + Math.min(leechCount, 10) * 75 + Math.min(ageDays, 120) * 5;
+    } else {
+      score = 1000 + Math.min(ageDays, 180) * 6;
+    }
   } else {
-    // 3. 尚未到期的高阶词：保持基础活性探索
-    score = 200 + ageDays * 2 - (lv * 60);
+    // 3. 尚未到期的高阶词：距离到期越近分数越高，已精通长间隔词极低打扰
+    const daysLeft = nextRev > now ? (nextRev - now) / (86400 * 1000) : 0;
+    score = 220 - Math.min(daysLeft, 90) * 2 - lv * 35;
   }
 
-  // 叠加动态随机扰动因子
-  score += Math.random() * 80;
+  // 跨设备 6 小时冷却降权：刚刚在手机/电脑评过「模糊/熟练」的词自动退后，避免刚背完立刻复现
+  if (lv >= 1 && hoursSinceRev < 6) {
+    score -= 1500;
+  }
+
+  // 轻微动态扰动，避免每次组卷完全僵化
+  score += Math.random() * 45;
   return score;
 }
 
@@ -2112,23 +2181,41 @@ function selectSmartFlashcardBatch(pool, targetN) {
   }
 
   const now = Date.now();
+  const COOLDOWN_MS = 6 * 3600 * 1000; // 6 小时跨设备复习冷却期
 
-  // 若已测试词数接近池总量，自动重置以便无缝开启新一轮全库循环
+  // 若已测试词数接近池总量，自动重置会话集合
   if (sessionTestedWordKeys.size >= pool.length - Math.min(5, Math.floor(targetN / 2))) {
     sessionTestedWordKeys.clear();
   }
 
-  // 1. 优先从当前会话尚未测过的词池中抽选
+  // 1. 优先过滤掉本会话已测过 + 跨设备 6 小时内刚评过「模糊/熟练」的冷却词
+  const freshAndCooled = pool.filter(w => {
+    const k = (w.text || w.word || '').toLowerCase().trim();
+    if (sessionTestedWordKeys.has(k)) return false;
+    const lv = parseInt(w.srsLevel) || 0;
+    const lastRev = parseInt(w.srsUpdatedAt) || 0;
+    if (lv >= 1 && lastRev > 0 && (now - lastRev) < COOLDOWN_MS) return false;
+    return true;
+  });
   const freshPool = pool.filter(w => !sessionTestedWordKeys.has((w.text || w.word || '').toLowerCase().trim()));
-  const candidatePool = freshPool.length >= targetN ? freshPool : pool;
+  const candidatePool = freshAndCooled.length >= targetN ? freshAndCooled : (freshPool.length >= targetN ? freshPool : pool);
 
-  // 2. 分桶 A: 到期应复习词 (srsLevel > 0 且 srsNextReview <= now，按最逾期优先)
+  // 2. 分桶 A: 到期应复习词 (按相对逾期率 overdueDays / interval 降序，最危险先抢救)
   const dueReviews = candidatePool.filter(w => (parseInt(w.srsLevel) || 0) > 0 && (parseInt(w.srsNextReview) || 0) <= now);
-  dueReviews.sort((a, b) => (parseInt(a.srsNextReview) || 0) - (parseInt(b.srsNextReview) || 0));
+  dueReviews.sort((a, b) => {
+    const intA = parseFloat(a.srsInterval) || 1;
+    const intB = parseFloat(b.srsInterval) || 1;
+    const ratioA = (now - (parseInt(a.srsNextReview) || 0)) / (intA * 86400 * 1000);
+    const ratioB = (now - (parseInt(b.srsNextReview) || 0)) / (intB * 86400 * 1000);
+    return ratioB - ratioA;
+  });
 
-  // 3. 分桶 B: 早期沉淀 / 最早加入生词 (srsLevel == 0，按加入时间最早优先，彻底解决老词无法出题问题)
+  // 3. 分桶 B: 顽固易忘词 + 早期沉淀生词 (srsLevel == 0，易忘词优先，其次最早老生词)
   const unmastered = candidatePool.filter(w => (parseInt(w.srsLevel) || 0) === 0);
-  const unmasteredOldest = [...unmastered].sort((a, b) => {
+  const unmasteredPriority = [...unmastered].sort((a, b) => {
+    const leechA = (parseInt(a.srsLapses) || 0) || (parseInt(a.srsReviews) || 0);
+    const leechB = (parseInt(b.srsLapses) || 0) || (parseInt(b.srsReviews) || 0);
+    if (leechA !== leechB) return leechB - leechA;
     const dateA = a.date ? (typeof a.date === 'number' ? a.date : new Date(a.date).getTime()) : 0;
     const dateB = b.date ? (typeof b.date === 'number' ? b.date : new Date(b.date).getTime()) : 0;
     return dateA - dateB;
@@ -2141,10 +2228,12 @@ function selectSmartFlashcardBatch(pool, targetN) {
     return dateB - dateA;
   });
 
-  // 科学配额：约 35% 到期复习词 + 约 40% 最早老生词 + 约 25% 近期新增生词
-  const quotaDue = Math.min(dueReviews.length, Math.max(1, Math.floor(targetN * 0.35)));
-  const quotaOld = Math.min(unmasteredOldest.length, Math.max(2, Math.floor(targetN * 0.40)));
-  const quotaNew = Math.min(unmasteredNewest.length, Math.max(1, Math.floor(targetN * 0.25)));
+  // 5. 动态配额：到期复习词积压较多时自动上浮配额（最高 60%），防止复习债务滚雪球；余量分配给易忘老词与新词
+  const dueShare = dueReviews.length >= targetN ? 0.60 : (dueReviews.length >= Math.floor(targetN * 0.5) ? 0.50 : 0.35);
+  const quotaDue = Math.min(dueReviews.length, Math.max(1, Math.floor(targetN * dueShare)));
+  const remainAfterDue = Math.max(0, targetN - quotaDue);
+  const quotaOld = Math.min(unmasteredPriority.length, Math.floor(remainAfterDue * 0.60));
+  const quotaNew = Math.min(unmasteredNewest.length, Math.max(1, remainAfterDue - quotaOld));
 
   const selectedSet = new Set();
   const selectedList = [];
@@ -2162,18 +2251,19 @@ function selectSmartFlashcardBatch(pool, targetN) {
   }
 
   addCandidates(dueReviews, quotaDue);
-  addCandidates(unmasteredOldest, quotaOld);
+  addCandidates(unmasteredPriority, quotaOld);
   addCandidates(unmasteredNewest, quotaNew);
 
-  // 5. 剩余配额按全库艾宾浩斯综合记忆紧迫度补充
+  // 6. 剩余配额按综合遗忘紧迫度补充（优先从 candidatePool 补，不足时从全 pool 补）
   if (selectedList.length < targetN) {
-    const remaining = candidatePool.filter(item => {
-      const key = (item.text || item.word || '').toLowerCase().trim();
-      return !selectedSet.has(key);
-    });
-
+    const remaining = candidatePool.filter(item => !selectedSet.has((item.text || item.word || '').toLowerCase().trim()));
     remaining.sort((a, b) => calculateMemoryUrgency(b, now) - calculateMemoryUrgency(a, now));
     addCandidates(remaining, targetN - selectedList.length);
+  }
+  if (selectedList.length < targetN) {
+    const fallbackRemaining = pool.filter(item => !selectedSet.has((item.text || item.word || '').toLowerCase().trim()));
+    fallbackRemaining.sort((a, b) => calculateMemoryUrgency(b, now) - calculateMemoryUrgency(a, now));
+    addCandidates(fallbackRemaining, targetN - selectedList.length);
   }
 
   // 组内 Fisher-Yates 随机乱序
@@ -2203,9 +2293,12 @@ function updateFlashcardList(resetIndex = false) {
   if (barUnrevealed) barUnrevealed.style.display = 'flex';
   if (barRevealed) barRevealed.style.display = 'none';
 
-  // 重置统计数据与单词去重打分表
+  // 重置统计数据与单词去重打分表、回炉巩固队列
   batchStats = { forgot: 0, hard: 0, good: 0, completedCount: 0 };
   batchRatedMap = new Map();
+  batchRequeueSet = new Set();
+  batchRequeueCounts = new Map();
+  batchInitialRatingMap = new Map();
 
   // 核心修复：闪卡自测池仅受熟练度（SRS）筛选器控制，绝不受顶部搜索框临时检索词干扰，保障艾宾浩斯组卷完整
   let pool = currentWords.filter(item => {
@@ -2739,7 +2832,12 @@ function renderFlashcard(keepRevealState = false) {
 
   const badgeEl = document.getElementById('fcSrsBadge');
   badgeEl.className = `srs-badge ${srs.class}`;
-  document.getElementById('fcSrsText').innerText = srs.label;
+  const leechCount = (parseInt(item.srsLapses) || 0);
+  const isLeech = leechCount >= 2 || ((parseInt(item.srsLevel) || 0) === 0 && (parseInt(item.srsReviews) || 0) >= 3);
+  const curCardKey = (item && item._uid) ? item._uid : word.toLowerCase().trim();
+  const isRequeuedCard = Boolean(item._isRequeued || (curCardKey && batchRequeueSet.has(curCardKey)));
+  const srsLabelText = isLeech ? `${srs.label} · 🔥易忘${leechCount >= 2 ? '×' + leechCount : ''}` : srs.label;
+  document.getElementById('fcSrsText').innerText = srsLabelText;
 
   const notesEl = document.getElementById('fcNotes');
   const notesBody = document.getElementById('fcNotesBody');
@@ -2759,20 +2857,22 @@ function renderFlashcard(keepRevealState = false) {
     const ansBox = document.getElementById('fcAnswerBox');
     if (ansBox) ansBox.style.display = 'block';
     const hint = document.getElementById('cardHintText');
-    if (hint) hint.innerText = "请根据记忆情况进行反馈";
+    if (hint) hint.innerText = isRequeuedCard ? "🔁 错词回炉巩固 · 请再次记忆反馈" : "请根据记忆情况进行反馈";
   } else {
     // 重置揭晓状态
     cardRevealed = false;
     const ansBox = document.getElementById('fcAnswerBox');
     if (ansBox) ansBox.style.display = 'none';
     const hint = document.getElementById('cardHintText');
-    if (hint) hint.innerText = "点击卡片翻转揭晓释义";
+    if (hint) hint.innerText = isRequeuedCard ? "🔁 错词回炉巩固 · 点击卡片翻转揭晓释义" : "点击卡片翻转揭晓释义";
   }
 
-  // 进度指示
-  document.getElementById('cardCurrentIndex').innerText = (cardIndex + 1).toString();
+  // 进度指示：以实际已通过/去重进度为准，确保回炉加练时进度条稳固在 1 ~ batchTotalTarget 内绝不溢出
+  const passedCount = Math.max(0, batchRatedMap.size - batchRequeueSet.size);
+  const displayProgress = Math.min(batchTotalTarget, Math.max(1, passedCount + (passedCount < batchTotalTarget ? 1 : 0)));
+  document.getElementById('cardCurrentIndex').innerText = displayProgress.toString();
   document.getElementById('cardTotalCount').innerText = batchTotalTarget.toString();
-  const pct = Math.min(100, ((cardIndex + 1) / batchTotalTarget) * 100);
+  const pct = Math.min(100, (displayProgress / Math.max(1, batchTotalTarget)) * 100);
   document.getElementById('cardProgressFill').style.width = `${pct}%`;
 }
 
@@ -2839,39 +2939,61 @@ function toggleCardReveal() {
   }
 }
 
-// 艾宾浩斯记忆反馈处理 (1: 忘了, 2: 模糊, 3: 熟练)
+// 艾宾浩斯 / SM-2 动态记忆反馈处理 (1: 忘了, 2: 模糊, 3: 熟练) + 组内错词回炉巩固
 function handleSRSFeedback(rating) {
   triggerHaptic(14);
   if (cardList.length === 0) return;
   const item = cardList[cardIndex];
   if (!item) return;
 
-  const currentLevel = parseInt(item.srsLevel) || 0;
-  let newLevel = currentLevel;
-  let intervalDays = 1;
+  if (rating === 1) SoundFx.playForgot();
+  else if (rating === 2) SoundFx.playHard();
+  else if (rating === 3) SoundFx.playSuccess();
 
-  if (rating === 1) { // 忘了
-    newLevel = 0;
-    intervalDays = 0.5;
-    SoundFx.playForgot();
-  } else if (rating === 2) { // 模糊
-    newLevel = Math.max(1, currentLevel);
-    intervalDays = 1;
-    SoundFx.playHard();
-  } else if (rating === 3) { // 熟练
-    newLevel = Math.min(3, currentLevel + 1);
-    intervalDays = newLevel === 3 ? 7 : (newLevel === 2 ? 3 : 1);
-    SoundFx.playSuccess();
-  }
+  const nowTs = Date.now();
+  const nextSrs = computeNextSRS(item, rating, nowTs);
+  item.srsLevel = nextSrs.srsLevel;
+  item.srsEase = nextSrs.srsEase;
+  item.srsInterval = nextSrs.srsInterval;
+  item.srsLapses = nextSrs.srsLapses;
+  item.srsNextReview = nextSrs.srsNextReview;
+  item.srsReviews = (parseInt(item.srsReviews) || 0) + 1;
+  item.updatedAt = nowTs;
+  item.srsUpdatedAt = nowTs;
 
-  // 按单词唯一键去重记录本组打分：回退重评同一张卡会覆盖更新该词分数，绝不重复叠加 completedCount 导致提前结束
+  // 按单词唯一键去重记录本组打分与错词回炉状态
   const getCardBatchKey = (c) => (c && c._uid) ? c._uid : ((c && (c.text || c.word)) || "").toLowerCase().trim();
   const cardKey = getCardBatchKey(item);
   if (cardKey) {
+    if (!batchInitialRatingMap.has(cardKey)) {
+      batchInitialRatingMap.set(cardKey, rating);
+    }
     batchRatedMap.set(cardKey, rating);
+
+    if (rating === 1) {
+      // 忘了：加入组内回炉巩固队列（最多回炉 2 次），插入到 6 张卡之后再次强化记忆
+      const rqCount = batchRequeueCounts.get(cardKey) || 0;
+      if (rqCount < 2) {
+        batchRequeueCounts.set(cardKey, rqCount + 1);
+        batchRequeueSet.add(cardKey);
+        const alreadyAhead = cardList.slice(cardIndex + 1).some(c => getCardBatchKey(c) === cardKey);
+        if (!alreadyAhead) {
+          const insertPos = Math.min(cardList.length, cardIndex + 7);
+          const requeueCopy = Object.assign({}, item, { _isRequeued: true });
+          cardList.splice(insertPos, 0, requeueCopy);
+        }
+      } else {
+        batchRequeueSet.delete(cardKey);
+      }
+    } else {
+      // 模糊或熟练：从回炉队列中毕业
+      batchRequeueSet.delete(cardKey);
+    }
   }
+
+  // 结算统计基于每个词本组「首次记忆反馈」（真实反映你最初忘了/模糊/熟练的数量）
   let forgotCnt = 0, hardCnt = 0, goodCnt = 0;
-  for (const r of batchRatedMap.values()) {
+  for (const r of batchInitialRatingMap.values()) {
     if (r === 1) forgotCnt++;
     else if (r === 2) hardCnt++;
     else if (r === 3) goodCnt++;
@@ -2879,19 +3001,14 @@ function handleSRSFeedback(rating) {
   batchStats.forgot = forgotCnt;
   batchStats.hard = hardCnt;
   batchStats.good = goodCnt;
-  batchStats.completedCount = batchRatedMap.size;
+  batchStats.completedCount = Math.max(0, batchRatedMap.size - batchRequeueSet.size);
 
-  const nowTs = Date.now();
-  item.srsLevel = newLevel;
-  item.srsNextReview = nowTs + intervalDays * 24 * 3600 * 1000;
-  item.srsReviews = (item.srsReviews || 0) + 1;
-  item.updatedAt = nowTs;
-  item.srsUpdatedAt = nowTs;
-
-  // 同步更新主词库中的该词
+  // 同步更新主词库中的该词（剔除临时 _isRequeued 标记）
   const realIdx = currentWords.findIndex(w => (w.text || w.word) === (item.text || item.word));
   if (realIdx !== -1) {
-    currentWords[realIdx] = Object.assign(currentWords[realIdx], item);
+    const cleanPatch = Object.assign({}, item);
+    delete cleanPatch._isRequeued;
+    currentWords[realIdx] = Object.assign(currentWords[realIdx], cleanPatch);
     isInternalSrsUpdate = true;
     chrome.storage.local.set({ savedWords: currentWords }, () => {
       setTimeout(() => { isInternalSrsUpdate = false; }, 300);
@@ -2899,8 +3016,9 @@ function handleSRSFeedback(rating) {
     });
   }
 
-  // 判断是否已完成本组自测
-  if (batchStats.completedCount >= batchTotalTarget) {
+  // 仅当本组所有词均已背过 且 所有回炉错词均已巩固通过 时才结束本组
+  if (batchRatedMap.size >= batchTotalTarget && batchRequeueSet.size === 0) {
+    batchStats.completedCount = batchTotalTarget;
     if (isStealthMode) {
       if (stealthSubMode === 'mail') {
         showStealthToast(`🎉 All ${batchTotalTarget} mail review items completed!`);
@@ -2913,12 +3031,12 @@ function handleSRSFeedback(rating) {
     return;
   }
 
-  // 平滑切换到下一张尚未打分的卡片（避免跳过末尾未背词，确保整组 50 词全部背完）
+  // 平滑切换到下一张尚未通过的卡片（未背词或待回炉错词）
   let nextIdx = (cardIndex + 1) % cardList.length;
   for (let step = 1; step <= cardList.length; step++) {
     const candidate = (cardIndex + step) % cardList.length;
     const cKey = getCardBatchKey(cardList[candidate]);
-    if (cKey && !batchRatedMap.has(cKey)) {
+    if (cKey && (!batchRatedMap.has(cKey) || batchRequeueSet.has(cKey))) {
       nextIdx = candidate;
       break;
     }
