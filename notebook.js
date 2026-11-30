@@ -3296,6 +3296,15 @@ function exitNoContextFilterMode() {
   applyFilter();
 }
 
+// 彻底清理不可见零宽字符、软连字符（外刊/PDF复制极易携带）与多余空白
+function normalizeSearchText(s) {
+  return String(s || "")
+    .replace(/[\u200B-\u200F\u202A-\u202E\u2060\uFEFF\u00AD]/g, "")
+    .replace(/\s+/g, " ")
+    .trim()
+    .toLowerCase();
+}
+
 function applyFilter() {
   if (isVariantFilterActive) {
     // 词根变体筛选模式：计算并展示所有变体列表
@@ -3339,7 +3348,8 @@ function applyFilter() {
 
   const searchInput = document.getElementById('searchInput');
   const rawQ = searchInput ? searchInput.value : "";
-  const q = rawQ.toLowerCase().trim();
+  const q = normalizeSearchText(rawQ);
+  const qBaseForms = q ? getBaseForms(q) : [];
 
   // 方案 1: 检索状态下为表格容器添加 .is-searching 类名，例句高亮优雅降权
   const viewTableContainer = document.getElementById('viewTableContainer');
@@ -3348,22 +3358,30 @@ function applyFilter() {
   }
 
   const filtered = currentWords.filter(item => {
-    // 文本匹配：仅搜索生词本身 (Word Only)
-    const wordText = (item.text || item.word || '').toLowerCase();
-    const matchText = !q || wordText.includes(q);
+    // 文本匹配：支持子串匹配 + 不可见字符清洗 + 词根变体/英美拼写双向匹配（与“添加新词”查重逻辑 100% 对齐）
+    const wordText = normalizeSearchText(item.text || item.word || '');
+    let matchText = !q || wordText.includes(q);
+    if (!matchText && qBaseForms.length > 1) {
+      matchText = qBaseForms.some(bf => bf && (wordText === bf || wordText.includes(bf)));
+    }
+    if (!matchText && q.length >= 3) {
+      const itemForms = getBaseForms(wordText);
+      matchText = itemForms.some(bf => bf && bf.includes(q));
+    }
 
-    // 熟练度多选匹配
+    // 熟练度多选匹配（Lv.3 熟练掌握同时覆盖新升级的 Lv.4 深度掌握与 Lv.5 已精通）
     let matchSrs = true;
     if (!selectedSrsSet.has('all')) {
-      const itemLv = (parseInt(item.srsLevel) || 0).toString();
-      matchSrs = selectedSrsSet.has(itemLv);
+      const rawLv = parseInt(item.srsLevel) || 0;
+      const bucketLv = rawLv >= 3 ? '3' : rawLv.toString();
+      matchSrs = selectedSrsSet.has(bucketLv);
     }
 
     return matchText && matchSrs;
   });
 
   filteredWords = filtered;
-  renderList(filtered, rawQ.trim());
+  renderList(filtered, q);
 }
 
 function saveAndRefresh() {
@@ -3745,14 +3763,14 @@ function initNotebookApp() {
     const btnSwitchToRoot = document.getElementById('btnSwitchToRootEdit');
 
     if (editIndexInput.value === "-1") {
-      const lowerWord = text.toLowerCase();
+      const lowerWord = normalizeSearchText(text);
       
       // 1. 优先检测生词库中是否已存在完全相同的生词 (彻底解决新增词条漏查重的问题)
-      const exactIdx = currentWords.findIndex(w => (w.text || w.word || "").toLowerCase().trim() === lowerWord);
+      const exactIdx = currentWords.findIndex(w => normalizeSearchText(w.text || w.word || "") === lowerWord);
       if (exactIdx !== -1) {
         const exactItem = currentWords[exactIdx];
         const srsLv = exactItem.srsLevel !== undefined ? exactItem.srsLevel : 0;
-        const lvName = ["生疏待背", "初识阶段", "巩固阶段", "熟练掌握"][srsLv] || `Lv.${srsLv}`;
+        const lvName = getSrsInfo(srsLv).label;
         if (variantWarn && variantWarnText && btnSwitchToRoot) {
           variantWarnText.innerHTML = `⚠️ 词库中已收录该生词 <strong>「${exactItem.text || exactItem.word}」</strong> (${lvName})`;
           btnSwitchToRoot.innerText = "改为编辑已有词条";
@@ -5051,7 +5069,7 @@ function initNotebookApp() {
   }
 
   if (searchInput) {
-    searchInput.addEventListener('input', () => {
+    const triggerSearchUpdate = () => {
       if (isVariantFilterActive) {
         isVariantFilterActive = false;
         const banner = document.getElementById('variantFilterBanner');
@@ -5064,7 +5082,7 @@ function initNotebookApp() {
       }
       updateSearchClearState();
 
-      if (searchInput.value.trim().length > 0) {
+      if (normalizeSearchText(searchInput.value).length > 0) {
         // 若用户在闪卡界面中在搜索框输入内容，记录原始视图并自动切换到列表以展示检索词条
         if (currentView === 'flashcard') {
           viewBeforeSearch = 'flashcard';
@@ -5076,7 +5094,10 @@ function initNotebookApp() {
         // 输入框内容被完全删空
         applyFilter();
       }
-    });
+    };
+    searchInput.addEventListener('input', triggerSearchUpdate);
+    searchInput.addEventListener('compositionend', triggerSearchUpdate);
+    searchInput.addEventListener('change', triggerSearchUpdate);
 
     searchInput.addEventListener('keydown', (e) => {
       if (e.key === 'Escape') {
