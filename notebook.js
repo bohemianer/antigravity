@@ -2485,10 +2485,13 @@ function renderStealthCodeCard() {
   const context = (item.context || item.sentence || "").trim() || `Core execution context for ${word}.`;
   const srs = getSrsInfo(item.srsLevel || 0);
 
-  const pct = Math.round(((cardIndex + 1) / batchTotalTarget) * 100);
+  const seenCount = batchInitialRatingMap.size;
+  const displayIdx = Math.min(batchTotalTarget, Math.max(1, item._isRequeued ? seenCount : seenCount + 1));
+  const pct = Math.round((displayIdx / Math.max(1, batchTotalTarget)) * 100);
   const progEl = document.getElementById('stealthProgressStatus');
   if (progEl) {
-    progEl.innerText = `Tests: ${cardIndex + 1}/${batchTotalTarget} passing (${pct}%)`;
+    const rqTag = batchRequeueSet.size > 0 ? ` (+${batchRequeueSet.size} retry)` : '';
+    progEl.innerText = `Tests: ${displayIdx}/${batchTotalTarget}${rqTag} passing (${pct}%)`;
   }
   const bcSym = document.getElementById('stealthBreadcrumbSymbol');
   if (bcSym) {
@@ -2596,11 +2599,14 @@ function renderStealthMailCard() {
   const trans = formatTrans(item.trans || item.definition || "");
   const notes = cleanNotes(item.notes);
   const context = (item.context || item.sentence || "").trim() || `Core operational context for ${word}.`;
-  const pct = Math.round(((cardIndex + 1) / batchTotalTarget) * 100);
+  const seenCount = batchInitialRatingMap.size;
+  const displayIdx = Math.min(batchTotalTarget, Math.max(1, item._isRequeued ? seenCount : seenCount + 1));
+  const pct = Math.round((displayIdx / Math.max(1, batchTotalTarget)) * 100);
 
   const progEl = document.getElementById('stealthProgressStatus');
   if (progEl) {
-    progEl.innerText = `Mail: ${cardIndex + 1}/${batchTotalTarget} reviewed (${pct}%)`;
+    const rqTag = batchRequeueSet.size > 0 ? ` (+${batchRequeueSet.size} retry)` : '';
+    progEl.innerText = `Mail: ${displayIdx}/${batchTotalTarget}${rqTag} reviewed (${pct}%)`;
   }
 
   const wordTextEl = document.getElementById('mailWordText');
@@ -2857,21 +2863,25 @@ function renderFlashcard(keepRevealState = false) {
     const ansBox = document.getElementById('fcAnswerBox');
     if (ansBox) ansBox.style.display = 'block';
     const hint = document.getElementById('cardHintText');
-    if (hint) hint.innerText = isRequeuedCard ? "🔁 错词回炉巩固 · 请再次记忆反馈" : "请根据记忆情况进行反馈";
+    if (hint) hint.innerText = isRequeuedCard ? "🔁 错词回炉巩固（不计入本组总数）· 请再次反馈" : "请根据记忆情况进行反馈";
   } else {
     // 重置揭晓状态
     cardRevealed = false;
     const ansBox = document.getElementById('fcAnswerBox');
     if (ansBox) ansBox.style.display = 'none';
     const hint = document.getElementById('cardHintText');
-    if (hint) hint.innerText = isRequeuedCard ? "🔁 错词回炉巩固 · 点击卡片翻转揭晓释义" : "点击卡片翻转揭晓释义";
+    if (hint) hint.innerText = isRequeuedCard ? "🔁 错词回炉巩固（不计入本组总数）· 点击翻转揭晓" : "点击卡片翻转揭晓释义";
   }
 
-  // 进度指示：以实际已通过/去重进度为准，确保回炉加练时进度条稳固在 1 ~ batchTotalTarget 内绝不溢出
-  const passedCount = Math.max(0, batchRatedMap.size - batchRequeueSet.size);
-  const displayProgress = Math.min(batchTotalTarget, Math.max(1, passedCount + (passedCount < batchTotalTarget ? 1 : 0)));
+  // 进度指示：严格按「50 个原词中已背词数」计数；回炉复习旧错词时进度冻结不占名额，并在总数旁标注待回炉数
+  const seenCount = batchInitialRatingMap.size;
+  const displayProgress = isRequeuedCard
+    ? Math.min(batchTotalTarget, Math.max(1, seenCount))
+    : Math.min(batchTotalTarget, seenCount + 1);
   document.getElementById('cardCurrentIndex').innerText = displayProgress.toString();
-  document.getElementById('cardTotalCount').innerText = batchTotalTarget.toString();
+  document.getElementById('cardTotalCount').innerText = batchRequeueSet.size > 0
+    ? `${batchTotalTarget} (+${batchRequeueSet.size}回炉)`
+    : batchTotalTarget.toString();
   const pct = Math.min(100, (displayProgress / Math.max(1, batchTotalTarget)) * 100);
   document.getElementById('cardProgressFill').style.width = `${pct}%`;
 }
@@ -2922,14 +2932,18 @@ function toggleCardReveal() {
   const barUnrevealed = document.getElementById('smartBarUnrevealed');
   const barRevealed = document.getElementById('smartBarRevealed');
 
+  const curItem = cardList[cardIndex];
+  const curKey = curItem ? ((curItem._uid) ? curItem._uid : ((curItem.text || curItem.word) || "").toLowerCase().trim()) : "";
+  const isRequeued = Boolean(curItem && (curItem._isRequeued || (curKey && batchRequeueSet.has(curKey))));
+
   if (cardRevealed) {
     ansBox.style.display = 'block';
-    hint.innerText = "请根据记忆情况进行反馈";
+    hint.innerText = isRequeued ? "🔁 错词回炉巩固（不计入本组总数）· 请再次反馈" : "请根据记忆情况进行反馈";
     if (barUnrevealed) barUnrevealed.style.display = 'none';
     if (barRevealed) barRevealed.style.display = 'flex';
   } else {
     ansBox.style.display = 'none';
-    hint.innerText = "点击卡片翻转揭晓释义";
+    hint.innerText = isRequeued ? "🔁 错词回炉巩固（不计入本组总数）· 点击翻转揭晓" : "点击卡片翻转揭晓释义";
     if (barUnrevealed) barUnrevealed.style.display = 'flex';
     if (barRevealed) barRevealed.style.display = 'none';
   }
