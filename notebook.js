@@ -1629,6 +1629,38 @@ async function doFullSync(notifyUser = false) {
   }
 }
 
+let flashcardSyncDebounceTimer = null;
+let hasPendingFlashcardSync = false;
+
+function scheduleFlashcardSync(delayMs = 10000) {
+  hasPendingFlashcardSync = true;
+  if (flashcardSyncDebounceTimer) clearTimeout(flashcardSyncDebounceTimer);
+  flashcardSyncDebounceTimer = setTimeout(() => {
+    flashcardSyncDebounceTimer = null;
+    if (hasPendingFlashcardSync) {
+      hasPendingFlashcardSync = false;
+      doFullSync(false);
+    }
+  }, delayMs);
+}
+
+function flushFlashcardSync() {
+  if (flashcardSyncDebounceTimer) {
+    clearTimeout(flashcardSyncDebounceTimer);
+    flashcardSyncDebounceTimer = null;
+  }
+  if (hasPendingFlashcardSync) {
+    hasPendingFlashcardSync = false;
+    doFullSync(false);
+  }
+}
+
+document.addEventListener('visibilitychange', () => {
+  if (document.visibilityState === 'hidden' && hasPendingFlashcardSync) {
+    flushFlashcardSync();
+  }
+});
+
 async function doWebDAVSync(notifyUser = false) {
   return doFullSync(notifyUser);
 }
@@ -2712,6 +2744,7 @@ function switchView(viewName, forceResetFlashcard = false) {
   if (tabCard) tabCard.classList.toggle('active', viewName === 'flashcard');
 
   if (viewName === 'table') {
+    flushFlashcardSync();
     applyFilter();
   } else if (viewName === 'flashcard') {
     // 核心保障：若已完成整组、卡片池为空或显式要求强制重置，自动拉取最新词库出题；若正在自测中，无缝热修补卡片数据保持进度！
@@ -3060,13 +3093,14 @@ function handleSRSFeedback(rating) {
     isInternalSrsUpdate = true;
     chrome.storage.local.set({ savedWords: currentWords }, () => {
       setTimeout(() => { isInternalSrsUpdate = false; }, 300);
-      doWebDAVSync(false);
+      scheduleFlashcardSync(10000); // 10 秒防抖合并上传，大幅减少 Gitee commit 频次并提升移动端流畅度
     });
   }
 
   // 仅当本组所有词均已背过 且 所有回炉错词均已巩固通过 时才结束本组
   if (batchRatedMap.size >= batchTotalTarget && batchRequeueSet.size === 0) {
     batchStats.completedCount = batchTotalTarget;
+    flushFlashcardSync(); // 整组完成时立即合并推送本组全部复习成果到云端
     if (isStealthMode) {
       if (stealthSubMode === 'mail') {
         showStealthToast(`🎉 All ${batchTotalTarget} mail review items completed!`);
