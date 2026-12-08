@@ -1312,17 +1312,55 @@ function updateSyncBadge(status, text, tooltip = "") {
 }
 
 let isFullSyncing = false;
+let pendingResyncAfterCurrent = false;
+
+// 写入前防竞态二次合并：如果网络同步耗时期间用户在本地刚修改/新增/删除了单词，
+// 二次拉取最新本地存储并与远端结果再次 CRDT 合并，彻底杜绝旧快照回滚覆盖刚保存的修改！
+async function commitMergedWordsSafely(mergedList, mergedDeletions, extraStorageFields = {}) {
+  const latestLocal = await new Promise(resolve => {
+    chrome.storage.local.get({ savedWords: [], deletedWords: {} }, resolve);
+  });
+  const combinedDeletions = Object.assign({}, mergedDeletions || {});
+  for (const [k, ts] of Object.entries(latestLocal.deletedWords || {})) {
+    const lk = k.toLowerCase().trim();
+    if (lk) combinedDeletions[lk] = Math.max(combinedDeletions[lk] || 0, ts || 0);
+  }
+  const safeList = (typeof mergeVocabLists === 'function')
+    ? mergeVocabLists(latestLocal.savedWords || [], mergedList || [], combinedDeletions, 0)
+    : mergedList;
+
+  // 若同步期间本地确实发生了新修改，标记同步结束后立刻补推一次确保云端最新
+  if (typeof hasVocabDiff === 'function' && hasVocabDiff(safeList, mergedList)) {
+    pendingResyncAfterCurrent = true;
+  }
+
+  await new Promise(resolve => {
+    chrome.storage.local.set(Object.assign({
+      savedWords: safeList,
+      deletedWords: combinedDeletions
+    }, extraStorageFields), resolve);
+  });
+  return { safeList, combinedDeletions };
+}
 
 // 全量多端融合同步引擎：欧路词典 OpenAPI 增量拉取 + 坚果云 WebDAV 双向合并
 async function doFullSync(notifyUser = false) {
   if (isFullSyncing) {
-    console.log("已有同步任务正在进行中，跳过重复触发");
+    console.log("已有同步任务正在进行中，已登记完成后自动补推最新修改");
+    pendingResyncAfterCurrent = true;
     return;
   }
   const lockAcquired = (typeof SyncLock !== 'undefined') ? await SyncLock.acquire('notebook') : true;
   if (!lockAcquired) {
-    console.log("后台正在执行同步任务，跳过重复并发触发");
+    console.log("后台正在执行同步任务，已登记稍后自动补推");
+    pendingResyncAfterCurrent = true;
     if (notifyUser) showToast('🔄 后台正在同步中，请稍候...', 'info', 2000);
+    setTimeout(() => {
+      if (pendingResyncAfterCurrent && !isFullSyncing) {
+        pendingResyncAfterCurrent = false;
+        doFullSync(false);
+      }
+    }, 3500);
     return;
   }
   isFullSyncing = true;
@@ -1371,16 +1409,12 @@ async function doFullSync(notifyUser = false) {
         giteeClient = new GiteeSyncClient(giteeConfig);
         const { mergedList, mergedDeletions, syncTime } = await giteeClient.performSync(list, delMap, lastSync);
 
-        await new Promise(resolve => {
-          chrome.storage.local.set({
-            savedWords: mergedList,
-            deletedWords: mergedDeletions,
-            lastGiteeSyncTime: syncTime || Date.now()
-          }, resolve);
+        const { safeList } = await commitMergedWordsSafely(mergedList, mergedDeletions, {
+          lastGiteeSyncTime: syncTime || Date.now()
         });
 
-        currentWords = mergedList;
-        giteeSuccessCount = mergedList.length;
+        currentWords = safeList;
+        giteeSuccessCount = safeList.length;
         if (currentView !== 'flashcard') {
           applyFilter();
         } else {
@@ -1417,16 +1451,12 @@ async function doFullSync(notifyUser = false) {
           webdavClient = new WebDAVClient(webdavConfig);
           const { mergedList, mergedDeletions, syncTime } = await webdavClient.performSync(list, delMap, lastSync);
 
-          await new Promise(resolve => {
-            chrome.storage.local.set({
-              savedWords: mergedList,
-              deletedWords: mergedDeletions,
-              lastWebDAVSyncTime: syncTime || Date.now()
-            }, resolve);
+          const { safeList } = await commitMergedWordsSafely(mergedList, mergedDeletions, {
+            lastWebDAVSyncTime: syncTime || Date.now()
           });
 
-          currentWords = mergedList;
-          webdavSuccessCount = mergedList.length;
+          currentWords = safeList;
+          webdavSuccessCount = safeList.length;
           if (currentView !== 'flashcard') {
             applyFilter();
           } else {
@@ -1592,6 +1622,10 @@ async function doFullSync(notifyUser = false) {
     isFullSyncing = false;
     window.__lastSyncAttemptTime = Date.now();
     if (typeof SyncLock !== 'undefined') await SyncLock.release();
+    if (pendingResyncAfterCurrent) {
+      pendingResyncAfterCurrent = false;
+      setTimeout(() => doFullSync(false), 350);
+    }
   }
 }
 
@@ -4653,7 +4687,13 @@ function initNotebookApp() {
 
         const originalDate = existingItem ? (existingItem.date || Date.now()) : Date.now();
         const originalUid = existingItem ? existingItem._uid : (editUid || ('w_' + originalDate + '_' + Math.random().toString(36).slice(2, 9)));
-        const updatedItem = {
+        // 严格单调递增 updatedAt（即便另一台设备时钟略超前，用户显式保存也必定胜出，绝不被旧云端覆盖回滚）
+        const prevTs = Math.max(
+          typeof existingItem?.updatedAt === 'number' ? existingItem.updatedAt : 0,
+          typeof originalDate === 'number' ? originalDate : (originalDate ? new Date(originalDate).getTime() || 0 : 0)
+        );
+        const strictlyNewerTs = Math.max(Date.now(), prevTs + 1000);
+        const updatedItem = Object.assign({}, existingItem || {}, {
           text: word,
           trans: trans,
           phonetic: cleanIPA(phonetic),
@@ -4661,13 +4701,13 @@ function initNotebookApp() {
           title: existingItem ? (existingItem.title || "") : "",
           url: existingItem ? (existingItem.url || "") : "",
           date: originalDate, // 核心：保持原创建时间戳，牢牢锁定在原有位置！
-          updatedAt: Date.now(),
+          updatedAt: strictlyNewerTs,
           notes: notes,
           srsLevel: existingItem ? (existingItem.srsLevel || 0) : 0,
           srsNextReview: existingItem ? (existingItem.srsNextReview || 0) : 0,
           srsReviews: existingItem ? (existingItem.srsReviews || 0) : 0,
           _uid: originalUid
-        };
+        });
 
         currentWords[idx] = updatedItem;
 

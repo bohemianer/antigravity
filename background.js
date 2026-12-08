@@ -745,6 +745,21 @@ function storageSyncGet(defaults) {
   return new Promise(resolve => chrome.storage.sync.get(defaults, resolve));
 }
 
+async function commitBgMergedSafely(mergedList, mergedDeletions, extraFields = {}) {
+  const latestLocal = await storageLocalGet({ savedWords: [], deletedWords: {} });
+  const combinedDeletions = Object.assign({}, mergedDeletions || {});
+  for (const [k, ts] of Object.entries(latestLocal.deletedWords || {})) {
+    const lk = k.toLowerCase().trim();
+    if (lk) combinedDeletions[lk] = Math.max(combinedDeletions[lk] || 0, ts || 0);
+  }
+  const safeList = mergeVocabLists(latestLocal.savedWords || [], mergedList || [], combinedDeletions, 0);
+  await storageLocalSet(Object.assign({
+    savedWords: safeList,
+    deletedWords: combinedDeletions
+  }, extraFields));
+  return safeList;
+}
+
 async function syncGiteeOnce() {
   const { giteeConfig: cfg } = await storageSyncGet({ giteeConfig: null });
   if (!cfg || !cfg.enabled || !cfg.owner || !cfg.repo || !cfg.token) return false;
@@ -756,9 +771,7 @@ async function syncGiteeOnce() {
       localRes.deletedWords || {},
       localRes.lastGiteeSyncTime || 0
     );
-    await storageLocalSet({
-      savedWords: mergedList,
-      deletedWords: mergedDeletions,
+    await commitBgMergedSafely(mergedList, mergedDeletions, {
       lastGiteeSyncTime: syncTime || Date.now()
     });
     return true;
@@ -779,9 +792,7 @@ async function syncWebDAVOnce() {
       localRes.deletedWords || {},
       localRes.lastWebDAVSyncTime || 0
     );
-    await storageLocalSet({
-      savedWords: mergedList,
-      deletedWords: mergedDeletions,
+    await commitBgMergedSafely(mergedList, mergedDeletions, {
       lastWebDAVSyncTime: syncTime || Date.now()
     });
     return true;

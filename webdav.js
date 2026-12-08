@@ -231,19 +231,20 @@ function mergeVocabLists(localList = [], remoteList = [], deletionsMap = {}, las
         return s.length > 0 && s !== "暂无上下文例句" && s !== "来自欧路词典同步";
       };
 
-      // 决胜例句：优先保留真实语境例句，两者都有或都没有时按 LWW
+      // 决胜例句：严格尊重更新时间戳（用户主动编辑或清空例句绝不被旧版本还原），仅防止欧路占位语覆盖真实例句
+      const isEudicPlaceholder = (c) => typeof c === 'string' && c.trim() === "来自欧路词典同步";
       let finalContext = "";
-      const lHasCtx = isMeaningfulContext(lItem.context);
-      const rHasCtx = isMeaningfulContext(rItem.context);
-      if (lHasCtx && !rHasCtx) {
-        finalContext = lItem.context;
-      } else if (!lHasCtx && rHasCtx) {
-        finalContext = rItem.context;
+      if (lUpdate > rUpdate) {
+        finalContext = (isEudicPlaceholder(lItem.context) && isMeaningfulContext(rItem.context)) ? rItem.context : (lItem.context ?? "");
+      } else if (rUpdate > lUpdate) {
+        finalContext = (isEudicPlaceholder(rItem.context) && isMeaningfulContext(lItem.context)) ? lItem.context : (rItem.context ?? "");
       } else {
-        finalContext = (isLocalNewer ? (lItem.context || rItem.context) : (rItem.context || lItem.context)) || "";
+        const lHasCtx = isMeaningfulContext(lItem.context);
+        const rHasCtx = isMeaningfulContext(rItem.context);
+        finalContext = (lHasCtx ? lItem.context : (rHasCtx ? rItem.context : (lItem.context || rItem.context))) || "";
       }
 
-      // 决胜释义：优先保留真实释义，两者都有时按 LWW
+      // 决胜释义：优先保留真实释义，两者都有时严格按 LWW
       const isPlaceholderTrans = (t) => !t || t.trim() === "" || t.trim() === "暂无中文释义" || t.trim() === "暂无释义";
       let finalTrans = "";
       if (!isPlaceholderTrans(lItem.trans) && isPlaceholderTrans(rItem.trans)) {
@@ -254,14 +255,14 @@ function mergeVocabLists(localList = [], remoteList = [], deletionsMap = {}, las
         finalTrans = (isLocalNewer ? (lItem.trans || rItem.trans) : (rItem.trans || lItem.trans)) || "";
       }
 
-      // 决胜笔记：优先保留有笔记的一方，两者都有时按 LWW
+      // 决胜笔记：严格尊重更新时间戳（支持用户主动修改或清空笔记），时间戳相同时优先保留非空
       let finalNotes = "";
-      if (lItem.notes && lItem.notes.trim() && (!rItem.notes || !rItem.notes.trim())) {
-        finalNotes = lItem.notes;
-      } else if (rItem.notes && rItem.notes.trim() && (!lItem.notes || !lItem.notes.trim())) {
-        finalNotes = rItem.notes;
+      if (lUpdate > rUpdate) {
+        finalNotes = lItem.notes !== undefined ? lItem.notes : (rItem.notes || "");
+      } else if (rUpdate > lUpdate) {
+        finalNotes = rItem.notes !== undefined ? rItem.notes : (lItem.notes || "");
       } else {
-        finalNotes = (isLocalNewer ? (lItem.notes !== undefined ? lItem.notes : rItem.notes) : (rItem.notes !== undefined ? rItem.notes : lItem.notes)) || "";
+        finalNotes = (lItem.notes && lItem.notes.trim()) ? lItem.notes : ((rItem.notes && rItem.notes.trim()) ? rItem.notes : "");
       }
 
       // 决胜 SRS 熟练度：按 srsUpdatedAt (或 updatedAt) 执行 LWW，确保“忘了/重置”降级操作能正确同步
