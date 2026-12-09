@@ -2366,14 +2366,20 @@ function updateFlashcardList(resetIndex = false) {
   batchRequeueCounts = new Map();
   batchInitialRatingMap = new Map();
 
-  // 核心修复：闪卡自测池仅受熟练度（SRS）筛选器控制，绝不受顶部搜索框临时检索词干扰，保障艾宾浩斯组卷完整
-  let pool = currentWords.filter(item => {
+  // 核心修复：闪卡自测池仅受熟练度（SRS）筛选器控制，并按规范化单词文本严格去重，确保单组闪卡绝不出现重复词
+  const seenPoolKeys = new Set();
+  let pool = [];
+  for (const item of currentWords) {
     if (!selectedSrsSet.has('all')) {
-      const itemLv = (parseInt(item.srsLevel) || 0).toString();
-      return selectedSrsSet.has(itemLv);
+      const rawLv = parseInt(item.srsLevel) || 0;
+      const bucketLv = rawLv >= 3 ? '3' : rawLv.toString();
+      if (!selectedSrsSet.has(bucketLv)) continue;
     }
-    return true;
-  });
+    const normKey = normalizeSearchText(item.text || item.word || '');
+    if (!normKey || seenPoolKeys.has(normKey)) continue;
+    seenPoolKeys.add(normKey);
+    pool.push(Object.assign({}, item, { _isRequeued: false }));
+  }
   
   if (currentBatchSize !== 'all') {
     const targetN = parseInt(currentBatchSize) || 20;
@@ -2907,7 +2913,7 @@ function renderFlashcard(keepRevealState = false) {
   badgeEl.className = `srs-badge ${srs.class}`;
   const leechCount = (parseInt(item.srsLapses) || 0);
   const isLeech = leechCount >= 2 || ((parseInt(item.srsLevel) || 0) === 0 && (parseInt(item.srsReviews) || 0) >= 3);
-  const curCardKey = (item && item._uid) ? item._uid : word.toLowerCase().trim();
+  const curCardKey = normalizeSearchText(word);
   const isRequeuedCard = Boolean(item._isRequeued || (curCardKey && batchRequeueSet.has(curCardKey)));
   const srsLabelText = isLeech ? `${srs.label} · 🔥易忘${leechCount >= 2 ? '×' + leechCount : ''}` : srs.label;
   document.getElementById('fcSrsText').innerText = srsLabelText;
@@ -3000,7 +3006,7 @@ function toggleCardReveal() {
   const barRevealed = document.getElementById('smartBarRevealed');
 
   const curItem = cardList[cardIndex];
-  const curKey = curItem ? ((curItem._uid) ? curItem._uid : ((curItem.text || curItem.word) || "").toLowerCase().trim()) : "";
+  const curKey = curItem ? normalizeSearchText((curItem.text || curItem.word) || "") : "";
   const isRequeued = Boolean(curItem && (curItem._isRequeued || (curKey && batchRequeueSet.has(curKey))));
 
   if (cardRevealed) {
@@ -3042,9 +3048,11 @@ function handleSRSFeedback(rating) {
   item.updatedAt = nowTs;
   item.srsUpdatedAt = nowTs;
 
-  // 按单词唯一键去重记录本组打分与错词回炉状态
-  const getCardBatchKey = (c) => (c && c._uid) ? c._uid : ((c && (c.text || c.word)) || "").toLowerCase().trim();
+  // 按规范化单词文本去重记录本组打分与错词回炉状态（避免 _uid 变化或重复拷贝导致同一词出现两次）
+  const getCardBatchKey = (c) => normalizeSearchText((c && (c.text || c.word)) || "");
   const cardKey = getCardBatchKey(item);
+  let movedCurrentCard = false;
+
   if (cardKey) {
     if (!batchInitialRatingMap.has(cardKey)) {
       batchInitialRatingMap.set(cardKey, rating);
@@ -3052,23 +3060,24 @@ function handleSRSFeedback(rating) {
     batchRatedMap.set(cardKey, rating);
 
     if (rating === 1) {
-      // 忘了：加入组内回炉巩固队列（最多回炉 2 次），插入到 6 张卡之后再次强化记忆
+      // 忘了：将当前卡片原地「移位」到 6 张卡之后回炉巩固（绝不拷贝出第二张重复卡，cardList 始终保持 100% 唯一词）
       const rqCount = batchRequeueCounts.get(cardKey) || 0;
       if (rqCount < 2) {
         batchRequeueCounts.set(cardKey, rqCount + 1);
         batchRequeueSet.add(cardKey);
-        const alreadyAhead = cardList.slice(cardIndex + 1).some(c => getCardBatchKey(c) === cardKey);
-        if (!alreadyAhead) {
-          const insertPos = Math.min(cardList.length, cardIndex + 7);
-          const requeueCopy = Object.assign({}, item, { _isRequeued: true });
-          cardList.splice(insertPos, 0, requeueCopy);
-        }
+        const [movedCard] = cardList.splice(cardIndex, 1);
+        movedCard._isRequeued = true;
+        const insertPos = Math.min(cardList.length, cardIndex + 6);
+        cardList.splice(insertPos, 0, movedCard);
+        movedCurrentCard = true;
       } else {
         batchRequeueSet.delete(cardKey);
+        item._isRequeued = false;
       }
     } else {
       // 模糊或熟练：从回炉队列中毕业
       batchRequeueSet.delete(cardKey);
+      item._isRequeued = false;
     }
   }
 
@@ -3113,9 +3122,10 @@ function handleSRSFeedback(rating) {
     return;
   }
 
-  // 平滑切换到下一张尚未通过的卡片（未背词或待回炉错词）
-  let nextIdx = (cardIndex + 1) % cardList.length;
-  for (let step = 1; step <= cardList.length; step++) {
+  // 平滑切换到下一张尚未通过的卡片（若当前卡已后移，则从当前下标 cardIndex 起找，避免跳过紧邻下一张新词）
+  const startStep = movedCurrentCard ? 0 : 1;
+  let nextIdx = (cardIndex + startStep) % cardList.length;
+  for (let step = startStep; step < cardList.length + startStep; step++) {
     const candidate = (cardIndex + step) % cardList.length;
     const cKey = getCardBatchKey(cardList[candidate]);
     if (cKey && (!batchRatedMap.has(cKey) || batchRequeueSet.has(cKey))) {
