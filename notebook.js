@@ -2010,6 +2010,7 @@ let batchRatedMap = new Map(); // 按词条唯一键去重记录本组各词最�
 let batchRequeueSet = new Set(); // 本组内点了「忘了」需要当场回炉巩固的词条集合
 let batchRequeueCounts = new Map(); // 每个词本组回炉次数（上限 2 次，防止无限死循环）
 let batchInitialRatingMap = new Map(); // 记录每个词本组首次打分，确保结算统计真实反映初始记忆状况
+let cardHistoryStack = []; // 真实浏览历史栈（存规范化词形 key），确保「上一个」永远精准回到刚才看过的词（即便该词因「忘了」被后移）
 let batchTotalTarget = 20;
 
 function sanitizeTranslationText(rawText) {
@@ -2365,6 +2366,7 @@ function updateFlashcardList(resetIndex = false) {
   batchRequeueSet = new Set();
   batchRequeueCounts = new Map();
   batchInitialRatingMap = new Map();
+  cardHistoryStack = [];
 
   // 核心修复：闪卡自测池仅受熟练度（SRS）筛选器控制，并按规范化单词文本严格去重，确保单组闪卡绝不出现重复词
   const seenPoolKeys = new Set();
@@ -3122,6 +3124,12 @@ function handleSRSFeedback(rating) {
     return;
   }
 
+  // 记录当前刚评分的词到真实浏览历史栈，确保点击「上一个」能精准回到刚才看过的词（即便该词因「忘了」被移位到后面）
+  if (cardKey && cardHistoryStack[cardHistoryStack.length - 1] !== cardKey) {
+    cardHistoryStack.push(cardKey);
+    if (cardHistoryStack.length > 200) cardHistoryStack.shift();
+  }
+
   // 平滑切换到下一张尚未通过的卡片（若当前卡已后移，则从当前下标 cardIndex 起找，避免跳过紧邻下一张新词）
   const startStep = movedCurrentCard ? 0 : 1;
   let nextIdx = (cardIndex + startStep) % cardList.length;
@@ -3143,6 +3151,12 @@ function handleSRSFeedback(rating) {
 
 function nextCard() {
   if (cardList.length === 0) return;
+  const curItem = cardList[cardIndex];
+  const curKey = curItem ? normalizeSearchText((curItem.text || curItem.word) || "") : "";
+  if (curKey && cardHistoryStack[cardHistoryStack.length - 1] !== curKey) {
+    cardHistoryStack.push(curKey);
+    if (cardHistoryStack.length > 200) cardHistoryStack.shift();
+  }
   cardIndex = (cardIndex + 1) % cardList.length;
   if (isStealthMode) {
     renderStealthCard();
@@ -3153,7 +3167,20 @@ function nextCard() {
 
 function prevCard() {
   if (cardList.length === 0) return;
-  cardIndex = (cardIndex - 1 + cardList.length) % cardList.length;
+  let targetIdx = -1;
+  while (cardHistoryStack.length > 0) {
+    const prevKey = cardHistoryStack.pop();
+    const foundIdx = cardList.findIndex(c => normalizeSearchText((c.text || c.word) || "") === prevKey);
+    if (foundIdx !== -1 && foundIdx !== cardIndex) {
+      targetIdx = foundIdx;
+      break;
+    }
+  }
+  if (targetIdx !== -1) {
+    cardIndex = targetIdx;
+  } else {
+    cardIndex = (cardIndex - 1 + cardList.length) % cardList.length;
+  }
   if (isStealthMode) {
     renderStealthCard();
   } else {
@@ -3163,6 +3190,7 @@ function prevCard() {
 
 function shuffleCards() {
   if (cardList.length <= 1) return;
+  cardHistoryStack = [];
   for (let i = cardList.length - 1; i > 0; i--) {
     const j = Math.floor(Math.random() * (i + 1));
     [cardList[i], cardList[j]] = [cardList[j], cardList[i]];
