@@ -2004,7 +2004,7 @@ function renderList(list, query = "") {
 }
 
 // ---------------- 艾宾浩斯交互闪卡系统 (SM-2 SRS + 定量组自测) ----------------
-let currentBatchSize = '20'; // 10, 20, 50, all
+let currentBatchSize = '20'; // 20, 50, 100, all
 let batchStats = { forgot: 0, hard: 0, good: 0, completedCount: 0 };
 let batchRatedMap = new Map(); // 按词条唯一键去重记录本组各词最终打分 (1|2|3)，防止回看重评或双击导致重复计数提前结束
 let batchRequeueSet = new Set(); // 本组内点了「忘了」需要当场回炉巩固的词条集合
